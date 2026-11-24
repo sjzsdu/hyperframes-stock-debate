@@ -803,34 +803,101 @@ output:
 
 ```
 .
-├── stocktalk/
-│   ├── __init__.py
-│   ├── __main__.py           # python -m stocktalk 入口
-│   ├── cli.py                # CLI 命令行入口
-│   ├── pipeline.py           # 流水线主逻辑
-│   ├── config/
-│   │   └── default.yaml      # 默认配置
-│   └── modules/
-│       ├── stock_data.py     # 股票数据获取
-│       ├── arcs.py           # 剧本骨架注册表（结构不再写死在 prompt 里）
-│       ├── dialogue_generator.py  # AI 对话生成
-│       ├── compliance.py     # 合规审核
-│       ├── tts_agent.py      # TTS 语音合成
-│       ├── hyperframes_builder.py  # 视频工程构建（含片尾互动图板）
-│       ├── cover.py          # 封面图（headless Chrome 截图）
-│       ├── cover_art.py      # AI 封面底图（按 ticker 生成并缓存、可降级）
-│       ├── review.py         # 审查页（成片 + 封面 + 文案 + 合规自检一页看全）
-│       ├── topic_picker.py   # 定时任务的选题（tongstock 热门榜 + 轮转记忆）
-│       ├── scheduler.py      # 排期引擎（发布窗口、窗口内随机、错过即认）
-│       ├── daemon.py         # 守护进程（常驻调度 + launchd 安装 + 每次跑完报结果）
-│       ├── notify.py         # 结果反馈（本机通知 / 手机 webhook / 邮件 / 任意命令）
-│       └── publisher.py      # 多平台发布
-├── third_party/
-│   └── social-auto-upload/   # 内嵌的发布工具（sau CLI，各平台登录 cookie 在此）
-├── tests/                    # pytest 全量回归
-├── pyproject.toml
+├── stocktalk/                     # 唯一的 Python 包（导入名 stocktalk，分发名/命令 tangulunjin）
+│   ├── __main__.py                # python -m stocktalk 入口（转 cli.main）
+│   ├── cli.py                     # tangulunjin：生成 / --check / --publish / --republish / --daemon / notify
+│   ├── pipeline.py                # 主编排 run()：阶段重试、封面补产、审查页、结果 sidecar
+│   ├── modules/                   # 生成链主体，按职责分七簇（见下方第二段）
+│   ├── platform/                  # Web/桌面控制面：只调度，不复制生成逻辑
+│   │   ├── server.py              #   tangulunjin-web：仅监听环回的 HTTP 服务
+│   │   ├── desktop.py             #   tangulunjin-desktop：pywebview 外壳
+│   │   ├── worker.py              #   串行执行器：以 publish=False 出片，发布另行触发
+│   │   ├── store.py               #   SQLite 账本：短事务、不可变成品、显式恢复
+│   │   ├── demo.py                #   --demo 离线验收夹具（绝不作为生产回落）
+│   │   ├── templates/index.html   #   工作台页面
+│   │   └── static/                #   workbench.js（由 frontend/ 编译）+ workbench.css
+│   ├── video_types/               # 视频类型注册表（纯数据）：debate / monologue 各 type.yaml + sample.json；templates.py 读本地资源
+│   ├── templates/                 # Jinja2：hyperframes/（成片工程）、cover/（封面）、review/（审查页）
+│   └── config/default.yaml        # 默认配置：额度、角色、音色、平台规格、骨架
+├── frontend/workbench.ts          # 工作台 TypeScript 源码 → npm run build → platform/static/workbench.js
+├── tests/                         # pytest 全量回归（36 个 test_*.py）
+├── examples/video_types/          # 类型扩展示例 market-brief（server / verify / 测试硬编码引用）
+├── scripts/                       # verify_platform|verify_types|verify_errors、export_sau_runtime，及 _ 前缀一次性 A/B 实验
+├── runtime/sau-requirements.txt   # 外置 SAU 快照的补充依赖（export_sau_runtime.py 写入安装指令）
+├── docs/platform-validation.md    # 首版本机实施验证记录
+├── evidence/                      # 验收原始产物（截图 / JSON，29 项，被 ACCEPTANCE 引用）
+├── ADR/                           # 5 篇架构决策记录（001 共享本地服务 … 005 任务存储）
+├── PRD.md ACCEPTANCE.md research.md ARCHITECTURE.md   # 阶段快照，读前先看顶部状态横幅
+├── config.monologue.yaml          # 独白形态示例配置
+├── config.platform.yaml           # 平台形态生产启动配置样例
+├── .env.example                   # 环境变量样例（.gitignore 特意放行）
+├── pyproject.toml / uv.lock       # 依赖声明与锁版本
+├── package.json / package-lock.json / tsconfig.json   # TS strict 构建链（只影响 frontend → static）
+├── third_party/                   # gitignore：外置 SAU 发布工具（sau CLI 与各平台 cookie）
+├── output/                        # gitignore：成片与运行期状态，见下一节
 └── README.md
 ```
+
+`modules/` 按职责分七簇：
+
+```
+stocktalk/modules/
+├── 数据      stock_data.py        # tongstock CLI 归一化访问（F10/财务/主营，唯一真源）
+│             topic_picker.py      # 定时任务选题（热门榜 + 轮转记忆）
+│             story_spotter.py     # 从多年财务池挑「最有故事」的角度
+│             episode_planner.py   # 确定性素材归一与五章叙事统筹
+│             business_rows.py     # 主营构成行分类口径常量
+├── 剧本      arcs.py              # 剧本骨架注册表（结构变成数据，不写死在 prompt 里）
+│             dialogue_generator.py # 可插拔 LLM 出对话
+│             compliance.py        # 合规审核
+│             copy_guard.py        # 套话/复读闸门
+│             opening_guard.py     # 开场门禁与跨期开场轮转
+│             numbers.py           # 中文数字：口播 vs 上屏分层
+│             sharpness.py         # 文案「锐度」判定清单
+│             risk_exchange.py     # 片尾风险提示接力
+├── 音画      tts_agent.py         # TTS 编排（provider 可插拔）
+│             hyperframes_builder.py # 视频工程构建（GSAP + 图板 + 论点绑定选图）
+│             cover.py             # 封面截图（headless Chrome）
+│             cover_art.py         # AI 封面底图（按 ticker 缓存、可降级）
+│             short_cut.py         # 抖音快评版剪辑
+│             review.py            # 审查页（成片+封面+文案+合规自检一页看全）
+├── 发布运维  publisher.py         # 六平台发布（调外置 sau）
+│             scheduler.py         # 排期引擎（窗口、窗口内随机、错过即认）
+│             daemon.py            # 守护进程（常驻调度 + launchd + 跑完报结果）
+│             notify.py            # 结果反馈（本机/手机 webhook/邮件/任意命令）
+│             runtime_lock.py      # CLI、daemon、HTTP 三路共用的跨进程锁
+└── providers/                     # AI 能力抽象：base.py(契约+注册表) + factory.py(按配置构造)
+              bailian_chat.py / openai_chat.py / oneapi.py / oneapi_http.py   # 对话
+              oneapi_media.py / oneapi_tts.py                                  # 网关媒体通道（TTS / 文生图）
+              volcengine_tts.py / bailian_tts.py / dashscope_ws_tts.py        # 语音
+```
+
+**AI 能力统一走 oneapi**：三种能力可以共用一把 `ONEAPI_API_KEY`，不必再配
+`VOLCENGINE_TTS_API_KEY` / `DASHSCOPE_API_KEY`。对话默认已是 `oneapi`；TTS 与封面
+底图的可切换实现已就绪，端点分别是 `/v1/audio/speech` 和 `/v1/images/generations`
+（标准 OpenAI 协议，网关已开放）。等网关把语音/文生图模型加进令牌授权范围后，
+按下面改配置即可，代码不用动：
+
+```yaml
+tts:
+  provider: oneapi
+  model: <网关语音模型 id>
+  output_format: wav                # 须与网关返回的容器一致
+  options:
+    voice: <默认音色>
+    voice_map: {bull: <音色>, bear: <音色>}
+cover:
+  ai:
+    provider: oneapi
+    model: <网关文生图模型 id>
+```
+
+当前令牌请求这两个端点会返回「该令牌无权使用模型」：封面会按既有契约**静默降级**
+成纯模板封面（不影响出片），TTS 则是**硬失败 abort**（项目红线：绝不静音出片），
+所以模型开通前不要把 `tts.provider` 切过去。
+
+本地生成物不列在上图：`.venv/`（依赖环境）、`tangulunjin.egg-info/`（editable 安装元数据）、
+`.workbuddy/`（本机会话记忆）。改包结构时请同步这一节——它没有自动生成，靠人肉与代码对齐。
 
 ## 输出文件
 
@@ -916,10 +983,14 @@ bl auth login --api-key sk-xxx
 `npm install -g hyperframes` 把这一步提前做掉。
 
 **`sau CLI 未找到` 或发布报环境错**
-内嵌的发布工具还没初始化：
+SAU 不在主仓里，需要按[外置发布工具说明](third_party/README.md)导出一份快照并安装补充依赖：
 ```bash
-cd $HOME/.local/share/stocktalk/sau && uv sync && cd ../..
+python scripts/export_sau_runtime.py --destination "$HOME/.local/share/stocktalk/sau"
+uv sync --locked --project "$HOME/.local/share/stocktalk/sau"
+uv pip install --python "$HOME/.local/share/stocktalk/sau/.venv/bin/python" -r runtime/sau-requirements.txt
 ```
+然后在配置里把 `publish.sau_dir` 与 `publish.sau_executable` 写成同一个根的绝对路径（`$HOME` 不会自动展开）。
+只出片不发布时不必安装它。
 
 **抖音发到一半要短信验证码**
 平台风控。交互终端下会直接提示你输入；无人值守时把验证码写进 `verify_code.txt`，

@@ -1,6 +1,6 @@
 # ADR-003 · oneapi 作为对话的唯一网关
 
-状态：首版范围已确认（WAN-207）。对话统一经 oneapi，TTS 与封面 AI 沿用现有路径。V1/V2 实网验证移交 WAN-208。
+状态：已实施（WAN-208，S2）；`stocktalk/modules/providers/oneapi.py` 与 `config.platform.yaml` 已落地。原为「首版范围已确认（WAN-207）」，决策内容不变；实网验证记录见 `docs/platform-validation.md`。
 
 ## 背景
 

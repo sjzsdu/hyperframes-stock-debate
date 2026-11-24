@@ -9,7 +9,12 @@ dialogue:
   options:
     base_url: https://oneapi.wnbgj.com/v1
     api_key_env: ONEAPI_API_KEY
-  model: qwen3.6-plus
+  # 必须与网关 GET /v1/models 返回的 id 完全一致：providers/oneapi.py 的工厂固定
+  # validate_model=True，chat() 每次先拉清单，model 不在里面直接抛 MODEL_UNAVAILABLE。
+  # 2026-11-23 实测该网关清单（11 项）中可用于对话的 id：
+  #   qwen-plus（推荐，中文长剧本 + 稳定 JSON 输出）、deepseek-v4-flash、deepseek-v4-pro
+  # 不要用 text-embedding-v3 / qwen3-vl-embedding / chat（content 为空，只有 reasoning_content）。
+  model: qwen-plus
   # 供应商专属参数（openai-compatible 才需要）：
   # options:
   #   base_url: https://api.openai.com/v1   # 兼容端点
@@ -174,6 +179,17 @@ tts:
   #                        key 走环境变量 VOLCENGINE_TTS_API_KEY（语音控制台专用，
   #                        与 Ark 大模型 key 不通用）。
   #   bailian-cli / dashscope-ws / auto —— 百炼链路（回滚把 provider 改回 auto 即可）。
+  #   oneapi            —— 网关 /v1/audio/speech，与对话共用 ONEAPI_API_KEY，
+  #                        不再需要 VOLCENGINE_TTS_API_KEY。端点已开放，等网关把
+  #                        语音模型加进令牌授权范围后再切（当前令牌请求会返回
+  #                        「无权使用模型」）。切法（把 id 换成网关实际值）：
+  #                          provider: oneapi
+  #                          model: <网关语音模型 id>
+  #                          output_format: wav      # 须与网关返回的容器一致
+  #                          options:
+  #                            voice: <默认音色>
+  #                            voice_map: {bull: <音色>, bear: <音色>}
+  #                        注意 TTS 是硬失败：模型未开通时 abort，绝不静音出片。
   provider: volcengine-doubao
   # 豆包供应商专属参数（bailian 的 model 字段对 volcengine 无效，音色在 characters.voice_id）
   options:
@@ -541,6 +557,15 @@ cover:
     # true 强制开（仍会因调用失败降级）；false 彻底关。
     # 临时关掉不用改配置：STOCKTALK_COVER_AI=0 环境变量优先。
     enabled: auto
+    # 供应商：bailian-cli（默认，bl 子进程）/ oneapi（网关 /v1/images/generations）。
+    # oneapi 与对话、TTS 共用 ONEAPI_API_KEY，切换只需：
+    #   provider: oneapi
+    #   model: <网关文生图模型 id>
+    #   options: {response_format: b64_json, send_seed: true, send_negative_prompt: true}
+    # 网关端点已开放，但当前令牌的授权范围还没有文生图模型（请求返回
+    # 「该令牌无权使用模型」）；此时底图会按既有契约静默降级成纯模板封面，
+    # 不影响出片与发布，所以可以先切、等模型开通即自动生效。
+    provider: bailian-cli
     # 走 `bl image generate` 子进程，凭据由 bl 自己解析：
     #   export DASHSCOPE_API_KEY=sk-...   （优先，与 TTS 的 dashscope provider 同一个变量）
     # 或者 bl auth login 一次，把凭据写进 ~/.bailian/config.json。

@@ -1,0 +1,15 @@
+# 默认拒绝，只放行构建/运行真正需要的输入。
+# 这样 output/（含视频与 cookies）、.env、.venv、third_party、凭据类文件都不会进镜像。
+*
+!pyproject.toml
+!README.md
+!config.platform.yaml
+!stocktalk
+!stocktalk/**
+!docker
+!docker/**
+
+# 源码缓存不进上下文（最后匹配优先）。
+stocktalk/**/__pycache__/
+stocktalk/**/*.py[cod]
+docker/**/__pycache__/

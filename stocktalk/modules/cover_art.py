@@ -1,10 +1,12 @@
 """AI 封面底图：为个股生成一张专属背景图，失败一律回落到现有封面。
 
-**为什么走 ``bl image generate`` 子进程**：与对话 provider 同一条 bailian-cli
-链路。凭据由 CLI 自己解析（``DASHSCOPE_API_KEY`` 环境变量优先，其次
-``bl auth login`` 写下的登录态），渲染链路上不新增 HTTP 客户端、不新增 Python
-依赖，与 ``BailianChatClient`` 的注入契约（``runner(argv, timeout) -> stdout``）
-完全一致，测试不需要网络也不需要真 CLI。
+**两条传输，一条降级契约**：默认走 ``bl image generate`` 子进程（bailian-cli
+链路，凭据 ``DASHSCOPE_API_KEY``），与 ``BailianChatClient`` 的注入契约
+（``runner(argv, timeout) -> stdout``）一致，测试不需要网络也不需要真 CLI。
+``cover.ai.provider: oneapi`` 则走网关 ``/v1/images/generations``，复用
+``ONEAPI_API_KEY``（与对话、TTS 同一把 key，见 ``providers/oneapi_media.py``）。
+两条传输都只在临时目录里留下一张图片，找产物 / 缓存 / 降级逻辑完全共用，
+所以「多一种供应商」不改变下面三条硬约束。
 
 三条硬约束（``tests/test_cover_art.py`` 逐条锁住）：
 
@@ -41,6 +43,13 @@ ENV_TOGGLE = "STOCKTALK_COVER_AI"
 DEFAULT_API_KEY_ENV = "DASHSCOPE_API_KEY"
 DEFAULT_MODEL = "wan2.6-t2i"
 DEFAULT_TIMEOUT_SECONDS = 240.0
+# AI 底图供应商：
+#   bailian-cli（默认）—— bl image generate 子进程，凭据 DASHSCOPE_API_KEY；
+#   oneapi          —— 网关 /v1/images/generations，凭据 ONEAPI_API_KEY
+#                      （与对话、TTS 同一把 key）。端点已开放，等网关侧把文生图
+#                      模型加进令牌授权范围即可切换，代码无需再改。
+DEFAULT_AI_PROVIDER = "bailian-cli"
+ONEAPI_KEY_ENV = "ONEAPI_API_KEY"
 # 模型输出的图片容器由服务端决定（png/jpeg/webp 都见过），靠文件头嗅探 mime。
 IMAGE_SUFFIXES: tuple[str, ...] = (".png", ".jpg", ".jpeg", ".webp")
 _MAX_IMAGE_BYTES = 12 * 1024 * 1024
@@ -218,23 +227,36 @@ class AiCoverArt:
     """Generate (and cache) one background image per ticker and cover preset."""
 
     def __init__(self, config: Mapping[str, Any] | None = None,
-                 runner: Runner | None = None) -> None:
+                 runner: Runner | None = None,
+                 transport: Any = None) -> None:
         merged = dict(config or {})
         cover = merged.get("cover") if isinstance(merged.get("cover"), Mapping) else {}
         has_section = isinstance(cover.get("ai"), Mapping)
         ai = cover.get("ai") if has_section else {}
+        self.provider = str(ai.get("provider") or DEFAULT_AI_PROVIDER).strip().lower()
         self.model = str(ai.get("model") or DEFAULT_MODEL).strip()
         self.timeout = float(ai.get("timeout_seconds", DEFAULT_TIMEOUT_SECONDS))
         self.negative_prompt = str(ai.get("negative_prompt") or NEGATIVE_PROMPT).strip()
         self.style = str(ai.get("style") or "").strip()
-        self.api_key_env = str(ai.get("api_key_env") or DEFAULT_API_KEY_ENV).strip()
+        default_key_env = ONEAPI_KEY_ENV if self.provider == "oneapi" else DEFAULT_API_KEY_ENV
+        self.api_key_env = str(ai.get("api_key_env") or default_key_env).strip()
         # ticker（默认，省钱且身份稳定）| episode（每期按新叙事重画）
         self.reuse = str(ai.get("reuse") or "ticker").strip().lower()
         self._mode = resolve_mode(ai.get("enabled"), section_present=has_section)
         self._runner = runner
         self._owns_transport = runner is None
+        # oneapi 分支的注入点（urlopen 形态），与 runner 互不干扰。
+        self._transport = transport
         self._failed = False
         self.last_error = ""
+        options = ai.get("options") if isinstance(ai.get("options"), Mapping) else {}
+        self.base_url = str(options.get("base_url") or "").strip()
+        # 非 OpenAI 标准字段（seed / negative_prompt / response_format）默认一律不发：
+        # 不同网关对未知字段的容忍度不同，最稳的是只发标准四件套；extract_image
+        # 同时兼容 b64_json 与 url，所以不强制 response_format。
+        self.response_format = str(options.get("response_format") or "").strip()
+        self._send_seed = bool(options.get("send_seed", False))
+        self._send_negative_prompt = bool(options.get("send_negative_prompt", False))
         output = merged.get("output") if isinstance(merged.get("output"), Mapping) else {}
         cache = str(ai.get("cache_dir") or "").strip()
         base = Path(cache).expanduser() if cache else Path(str(output.get("dir") or "output")) / "cover-art"
@@ -254,6 +276,11 @@ class AiCoverArt:
         """
         if self._mode == "off":
             return False
+        if self.provider == "oneapi":
+            # 网关模式只认 ONEAPI_API_KEY（或注入的传输）；bl / dashscope 与它无关。
+            if self._transport is not None:
+                return True
+            return bool(os.environ.get(self.api_key_env, "").strip())
         if not self._owns_transport:
             return True
         if os.environ.get(self.api_key_env, "").strip():
@@ -301,15 +328,25 @@ class AiCoverArt:
         back in — that is the only thing a new episode changes.
         """
         ticker = re.sub(r"[^0-9A-Za-z_-]", "", str(stock_code)) or "unknown"
-        material = "|".join((self.model, size, str(seed), self.style, self.reuse,
-                             f"{prompt}|{narrative}" if self.reuse == "episode" else ""))
+        parts = [self.model, size, str(seed), self.style, self.reuse,
+                 f"{prompt}|{narrative}" if self.reuse == "episode" else ""]
+        # 默认 provider **不进** digest：老缓存继续命中，不因这次扩展白付一次生成费。
+        # 切到 oneapi 才换键——换供应商等于换了一套画面，不该复用旧图。
+        if self.provider != DEFAULT_AI_PROVIDER:
+            parts.insert(0, self.provider)
+        material = "|".join(parts)
         digest = hashlib.sha256(material.encode("utf-8")).hexdigest()[:10]
         return self.cache_dir / ticker / f"{size}-{digest}"
 
     def _render(self, prompt: str, preset: tuple[int, int], seed: int, target: Path) -> None:
         with tempfile.TemporaryDirectory(prefix="stocktalk-cover-art-") as temp:
             out_dir = Path(temp)
-            self._run(self._argv(prompt, preset, seed, out_dir), self.timeout)
+            # 两条传输只负责「在 out_dir 里留下一张图片」；找产物、搬进缓存、
+            # 失败降级全部复用同一段逻辑，模板层完全不感知供应商差异。
+            if self.provider == "oneapi":
+                self._generate_oneapi(prompt, preset, seed, out_dir)
+            else:
+                self._run(self._argv(prompt, preset, seed, out_dir), self.timeout)
             produced = sorted(
                 (path for path in out_dir.iterdir()
                  if path.suffix.lower() in IMAGE_SUFFIXES and path.stat().st_size > 0),
@@ -321,6 +358,52 @@ class AiCoverArt:
             target.parent.mkdir(parents=True, exist_ok=True)
             # 同文件系统内的 rename，半张图不会被后续的缓存命中读到。
             shutil.move(str(produced[0]), str(target))
+
+    def _generate_oneapi(self, prompt: str, preset: tuple[int, int], seed: int,
+                         out_dir: Path) -> None:
+        """走网关 ``/v1/images/generations``，把图片落到 ``out_dir``。
+
+        只发 OpenAI 标准四件套（model/prompt/n/size），其余字段按 options 显式开启：
+        不同网关对未知字段的容忍度不同，最稳的是先让请求能过去。响应同时兼容
+        ``b64_json`` 与 ``url``（见 ``oneapi_media.extract_image``）。
+
+        这里抛出的任何异常都会被 ``background_uri`` 兜住 → 降级成纯模板封面，
+        所以「网关暂时没开文生图模型」不会打断渲染与发布。
+        """
+        # 延迟导入：默认的 bl 路径完全不加载 oneapi 相关模块，零副作用。
+        from stocktalk.modules.providers.oneapi_media import BASE_URL, extract_image, media_request
+
+        width, height = preset
+        payload: dict[str, Any] = {
+            "model": self.model,
+            "prompt": prompt,
+            "n": 1,
+            "size": f"{int(width)}x{int(height)}",
+        }
+        if self.response_format:
+            payload["response_format"] = self.response_format
+        if self._send_negative_prompt and self.negative_prompt:
+            payload["negative_prompt"] = self.negative_prompt
+        if self._send_seed:
+            payload["seed"] = int(seed)
+        data = media_request(
+            "/images/generations", payload,
+            api_key_env=self.api_key_env,
+            base_url=self.base_url or BASE_URL,
+            timeout=self.timeout,
+            urlopen=self._transport,
+        )
+        if not isinstance(data, dict):
+            raise RuntimeError("oneapi 文生图返回了非 JSON 响应")
+        raw = extract_image(data)
+        if not raw or len(raw) > _MAX_IMAGE_BYTES:
+            raise RuntimeError("oneapi 文生图返回的图片为空或超过大小上限")
+        suffix = ".png"
+        if raw.startswith(b"\xff\xd8\xff"):
+            suffix = ".jpg"
+        elif raw.startswith(b"RIFF") and raw[8:12] == b"WEBP":
+            suffix = ".webp"
+        (out_dir / f"cover_0{suffix}").write_bytes(raw)
 
     def _argv(self, prompt: str, preset: tuple[int, int], seed: int, out_dir: Path) -> list[str]:
         width, height = preset
@@ -355,5 +438,6 @@ class AiCoverArt:
         return completed.stdout
 
 
-__all__ = ["AiCoverArt", "ENV_TOGGLE", "DEFAULT_MODEL", "art_prompt", "art_seed",
-           "error_detail", "image_data_uri", "industry_imagery", "resolve_mode"]
+__all__ = ["AiCoverArt", "ENV_TOGGLE", "DEFAULT_MODEL", "DEFAULT_AI_PROVIDER",
+           "ONEAPI_KEY_ENV", "art_prompt", "art_seed", "error_detail",
+           "image_data_uri", "industry_imagery", "resolve_mode"]

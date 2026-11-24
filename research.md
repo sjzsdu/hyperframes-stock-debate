@@ -1,5 +1,10 @@
 # research.md — 现状能力盘点（阶段 1 / WAN-206）
 
+> **状态：阶段快照（只读）** · 基线 `e9cddcc` · 冻结于 2026-11-22
+>
+> 本文是 WAN-206 阶段 1 的**只读现状盘点**。其中「无任何 Web/桌面 UI」「oneapi 一处引用都没有」「运行期依赖只有 4 个」等结论在 WAN-208 落地后**已不成立**，仅代表 `e9cddcc` 时点。
+> 查现状请看 `README.md` 与本分支代码，不要把本文当最新事实。
+
 > 本文件只做只读盘点，不改代码、不开 PR、不做技术选型定稿。
 >
 > **证据约定**：以下所有 `path:line` 均相对仓库检出根 `hyperframes-stock-debate/`（本次核对的 HEAD：`e9cddcc`，分支 `agent/codex-juzhongdemacbook-pro-loc/bac79cad5c92`）。第三方 vendored 目录内的文件单独标注。行号可用 `nl -ba <path> | sed -n '<n>p'` 之类只读命令直接核对；命令中的统计数字均来自本次实际执行，见文末「可复现核对命令」。

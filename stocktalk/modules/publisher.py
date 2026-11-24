@@ -367,9 +367,10 @@ def check_environment(config: Mapping[str, Any] | None = None, publisher: SauPub
 
         art = CoverGenerator(resolved.config).ai
         if art.enabled:
-            found["cover_ai"] = (True, f"{art.model} → {art.cache_dir}")
+            found["cover_ai"] = (True, f"{art.provider}: {art.model} → {art.cache_dir}")
         else:
-            found["cover_ai"] = (False, "未启用（cover.ai.enabled / 缺少 DASHSCOPE_API_KEY 与 bl）")
+            found["cover_ai"] = (False,
+                                 f"未启用（cover.ai.enabled / 缺少 {art.api_key_env}）")
     except Exception as exc:  # pragma: no cover - defensive
         found["cover_ai"] = (False, str(exc))
     checks: list[dict[str, Any]] = []

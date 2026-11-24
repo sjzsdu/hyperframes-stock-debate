@@ -1,6 +1,6 @@
 # ADR-005 · SQLite 任务账本与隔离产物目录
 
-状态：提案。
+状态：已实施（WAN-208，S4）；`stocktalk/platform/store.py` 的 SQLite/WAL 任务账本已落地。原为「提案」。
 
 ## 背景
 

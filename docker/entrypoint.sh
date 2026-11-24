@@ -1,0 +1,81 @@
+#!/usr/bin/env bash
+# 容器入口：只做镜像/启动适配（卷权限、配置、代理、信号），不改应用业务逻辑。
+set -Eeuo pipefail
+
+DATA_DIR="${STOCKTALK_DATA_DIR:-/data}"
+CONFIG_SOURCE="${STOCKTALK_CONFIG:-/app/config.platform.yaml}"
+APP_UID="${STOCKTALK_UID:-10001}"
+APP_GID="${STOCKTALK_GID:-10001}"
+INTERNAL_PORT="${STOCKTALK_INTERNAL_PORT:-8766}"
+PUBLIC_ORIGIN="${STOCKTALK_PUBLIC_ORIGIN:-}"
+
+log() { printf '[stock-video] %s\n' "$*" >&2; }
+
+if [[ ! -f "$CONFIG_SOURCE" ]]; then
+    log "配置文件不存在: ${CONFIG_SOURCE}"
+    exit 1
+fi
+if [[ -z "${ONEAPI_API_KEY:-}" ]]; then
+    log "ONEAPI_API_KEY 未注入：模型列表等接口会返回配置错误。请用 -e ONEAPI_API_KEY=... 传入。"
+fi
+
+# 挂载卷常常是 root 属主：入口先修权限，再降权到应用用户。
+install -d -m 0750 "${DATA_DIR}" "${DATA_DIR}/platform" "${DATA_DIR}/output"
+chown -R "${APP_UID}:${APP_GID}" "${DATA_DIR}" 2>/dev/null || true
+chmod 0750 "${DATA_DIR}" "${DATA_DIR}/platform" "${DATA_DIR}/output"
+if ! gosu "${APP_UID}:${APP_GID}" test -w "${DATA_DIR}"; then
+    log "数据目录不可写: ${DATA_DIR}（检查卷挂载权限）"
+    exit 1
+fi
+
+# 以仓库的 config.platform.yaml 为基准，仅把运行数据目录改写为 /data/output。
+RUNTIME_CONFIG="${DATA_DIR}/runtime.config.yaml"
+/opt/venv/bin/python - "${CONFIG_SOURCE}" "${RUNTIME_CONFIG}" "${DATA_DIR}/output" <<'PY'
+import pathlib
+import sys
+import yaml
+
+src, dst, output_dir = sys.argv[1:]
+config = yaml.safe_load(pathlib.Path(src).read_text(encoding="utf-8")) or {}
+config.setdefault("output", {})["dir"] = output_dir
+pathlib.Path(dst).write_text(
+    yaml.safe_dump(config, allow_unicode=True, sort_keys=False), encoding="utf-8"
+)
+PY
+chown "${APP_UID}:${APP_GID}" "${RUNTIME_CONFIG}"
+chmod 0640 "${RUNTIME_CONFIG}"
+
+# 渲染代理配置：只替换 PUBLIC_ORIGIN，其余 nginx 变量保持原样。
+export PUBLIC_ORIGIN
+envsubst '${PUBLIC_ORIGIN}' \
+    < /etc/nginx/stocktalk/nginx.conf.template \
+    > /etc/nginx/conf.d/stocktalk.conf
+nginx -t
+
+# 应用继续监听 127.0.0.1:<INTERNAL_PORT>，保留 Host/Origin + CSRF 校验；
+# nginx 对外监听 0.0.0.0:8765 并归一 Host/Origin（见 nginx.conf.template）。
+nginx -g 'daemon off;' &
+NGINX_PID=$!
+gosu "${APP_UID}:${APP_GID}" tangulunjin-web \
+    --config "${RUNTIME_CONFIG}" \
+    --data-dir "${DATA_DIR}/platform" \
+    --port "${INTERNAL_PORT}" &
+APP_PID=$!
+
+shutdown() {
+    local code="${1:-0}"
+    trap - TERM INT
+    log "收到退出信号，停止 worker 与代理"
+    kill -TERM "${APP_PID}" "${NGINX_PID}" 2>/dev/null || true
+    wait "${APP_PID}" 2>/dev/null || true
+    wait "${NGINX_PID}" 2>/dev/null || true
+    exit "${code}"
+}
+trap 'shutdown 0' TERM INT
+
+# 任一主进程退出即收掉另一个，并把它自己的退出码透给 Docker。
+set +e
+wait -n "${APP_PID}" "${NGINX_PID}"
+status=$?
+set -e
+shutdown "${status}"

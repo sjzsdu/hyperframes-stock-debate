@@ -1,0 +1,30 @@
+# 由 docker/entrypoint.sh 用 envsubst 渲染：仅 ${PUBLIC_ORIGIN} 会被替换。
+# 作用：把容器外 8765 的 Host/Origin 归一到应用期望的 127.0.0.1:8766。
+# 不关 CSRF：X-CSRF-Token、SameSite=Strict 会话 cookie 仍由应用逐请求校验。
+server {
+    listen 0.0.0.0:8765 default_server;
+    server_name _;
+    client_max_body_size 16k;  # 与 Flask MAX_CONTENT_LENGTH 一致
+
+    location / {
+        # 边缘同源门禁：Origin 的 host 必须与请求的 Host 相同（允许显式 PUBLIC_ORIGIN）。
+        # 用正则反向引用比较，避免在 if 的字符串里嵌套变量。
+        set $stocktalk_pair "${http_origin}::${http_host}";
+        set $stocktalk_origin_ok 0;
+        if ($http_origin = "") { set $stocktalk_origin_ok 1; }
+        if ($stocktalk_pair ~ "^http://([^:/]+(?::[0-9]+)?)::\1$") { set $stocktalk_origin_ok 1; }
+        if ($stocktalk_pair ~ "^https://([^:/]+(?::[0-9]+)?)::\1$") { set $stocktalk_origin_ok 1; }
+        if ($http_origin = "${PUBLIC_ORIGIN}") { set $stocktalk_origin_ok 1; }
+        if ($stocktalk_origin_ok = 0) { return 403; }
+
+        proxy_pass http://127.0.0.1:8766;
+        proxy_http_version 1.1;
+        proxy_set_header Host 127.0.0.1:8766;
+        proxy_set_header Origin http://127.0.0.1:8766;
+        proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+        proxy_set_header X-Forwarded-Proto $scheme;
+        proxy_set_header Connection "";
+        proxy_buffering off;
+        proxy_read_timeout 300s;
+    }
+}

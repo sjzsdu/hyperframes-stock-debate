@@ -1,0 +1,9 @@
+#!/usr/bin/env bash
+# 镜像内适配：应用固定调用 `npx --yes hyperframes ...`。
+# 现代 npx 即便 PATH 上已有全局包也会去 registry 安装，这里直接转到构建期固定的
+# 全局 HyperFrames，保证首次渲染零下载；其他 npx 调用原样透传。
+if [[ "${1:-}" == "--yes" && "${2:-}" == "hyperframes" ]]; then
+    shift 2
+    exec /usr/local/bin/hyperframes "$@"
+fi
+exec /usr/local/bin/npx.real "$@"

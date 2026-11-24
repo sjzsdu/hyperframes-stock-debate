@@ -117,7 +117,8 @@ class CoverGenerator:
     def __init__(self, config: Mapping[str, Any] | None = None,
                  screenshotter: Screenshotter | None = None,
                  chrome: str | None = None,
-                 art_runner: ArtRunner | None = None) -> None:
+                 art_runner: ArtRunner | None = None,
+                 art_transport: Any = None) -> None:
         self.config = dict(config or {})
         cover = self.config.get("cover", {}) if isinstance(self.config.get("cover"), Mapping) else {}
         self.enabled = bool(cover.get("enabled", True))
@@ -136,8 +137,8 @@ class CoverGenerator:
         self.style_config = str(cover.get("style") or "auto").strip().lower()
         self.compliance = ComplianceAgent(self.config)
         # AI 底图（cover.ai）：一张按个股生成的背景层，可降级、按 ticker 缓存。
-        # art_runner 只为测试注入；生产走 bl image generate 子进程。
-        self.ai = AiCoverArt(self.config, runner=art_runner)
+        # 两个注入点只为测试：art_runner → bl 子进程；art_transport → oneapi 网关。
+        self.ai = AiCoverArt(self.config, runner=art_runner, transport=art_transport)
 
     # ------------------------------------------------------------------
     # Environment
