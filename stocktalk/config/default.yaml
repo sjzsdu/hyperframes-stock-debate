@@ -174,34 +174,32 @@ compliance:
     - 一定赚
 
 tts:
-  # TTS 供应商（2026-10-05 切到豆包，体验新版声音）：
-  #   volcengine-doubao —— 火山引擎豆包语音合成 2.0（抖音流行音色同源），
-  #                        key 走环境变量 VOLCENGINE_TTS_API_KEY（语音控制台专用，
-  #                        与 Ark 大模型 key 不通用）。
-  #   bailian-cli / dashscope-ws / auto —— 百炼链路（回滚把 provider 改回 auto 即可）。
-  #   oneapi            —— 网关 /v1/audio/speech，与对话共用 ONEAPI_API_KEY，
-  #                        不再需要 VOLCENGINE_TTS_API_KEY。端点已开放，等网关把
-  #                        语音模型加进令牌授权范围后再切（当前令牌请求会返回
-  #                        「无权使用模型」）。切法（把 id 换成网关实际值）：
-  #                          provider: oneapi
-  #                          model: <网关语音模型 id>
-  #                          output_format: wav      # 须与网关返回的容器一致
-  #                          options:
-  #                            voice: <默认音色>
-  #                            voice_map: {bull: <音色>, bear: <音色>}
-  #                        注意 TTS 是硬失败：模型未开通时 abort，绝不静音出片。
-  provider: volcengine-doubao
-  # 豆包供应商专属参数（bailian 的 model 字段对 volcengine 无效，音色在 characters.voice_id）
+  # TTS 供应商（2026-11-29 定案：项目只依赖 oneapi，情感演绎走文本控制标签）：
+  #   oneapi —— 网关 /v1/audio/speech + qwen-audio-3.1-tts-flash。网关 schema 不接
+  #             instruction，但该模型支持把 [excited]/[serious] 等情感标签直接写进
+  #             text，网关原样透传。实测不同标签产出字节完全不同的音频，演绎恢复。
+  #             **音色名带 _v3.1 后缀**；网关白名单目前只放行三个音色：
+  #             longanhuan_v3.1(女) / longwan_v3.1(女) / longfei_v3.1(男)，
+  #             其余（longshu_v3.1 等）网关本地 400 拒绝。想要更多男声需在网关
+  #             model_capability.go 的 Voices 白名单里加。
+  #   volcengine-doubao —— 火山豆包 2.0（直连，context_texts 情感指令）。用户原本
+  #             满意的声音，但违反「只依赖 oneapi」硬约束，保留作底座不启用。
+  #   bailian-cli / dashscope-ws / auto —— 更旧的回滚底座。
+  provider: oneapi
   options:
-    api_key_env: VOLCENGINE_TTS_API_KEY
-    resource_id: seed-tts-2.0
-    # 2026-11-19：本机 Clash TUN 重连会抛 SSL UNEXPECTED_EOF_WHILE_READING。
-    # 单句级指数退避重试（1s/2s/4s），4xx 鉴权错误不重试；重试耗尽仍按
-    # TTS 硬失败中止，绝不降级成静音成片。抖动严重时可把这两个值调大。
-    network_retries: 3
-    network_backoff: 1.0
-  # 下面这些仅 bailian 链路使用，保留作回滚底座
-  model: cosyvoice-v3-flash
+    voice: longanhuan_v3.1
+    # 网关白名单里唯一的男声 longfei_v3.1（热血磁性男 30-35岁）。
+    # 情感标签按角色注入 text 开头，恢复豆包时代「热情/冷静」的对辩气质。
+    voice_map:
+      bull: longanhuan_v3.1
+      bear: longfei_v3.1
+      narrator: longfei_v3.1
+    emotion_tags:
+      bull: excited      # 热情、兴奋、带冲劲
+      bear: serious      # 冷静、审视、笃定克制
+      narrator: serious
+    response_format: wav
+  model: qwen-audio-3.1-tts-flash
   output_format: wav
   # 音频会保留约 60ms 尾音，再留 120ms 对话换气，避免机械空档。
   pause_between_segments: 0.12
@@ -557,22 +555,22 @@ cover:
     # true 强制开（仍会因调用失败降级）；false 彻底关。
     # 临时关掉不用改配置：STOCKTALK_COVER_AI=0 环境变量优先。
     enabled: auto
-    # 供应商：bailian-cli（默认，bl 子进程）/ oneapi（网关 /v1/images/generations）。
-    # oneapi 与对话、TTS 共用 ONEAPI_API_KEY，切换只需：
-    #   provider: oneapi
-    #   model: <网关文生图模型 id>
-    #   options: {response_format: b64_json, send_seed: true, send_negative_prompt: true}
-    # 网关端点已开放，但当前令牌的授权范围还没有文生图模型（请求返回
-    # 「该令牌无权使用模型」）；此时底图会按既有契约静默降级成纯模板封面，
-    # 不影响出片与发布，所以可以先切、等模型开通即自动生效。
-    provider: bailian-cli
-    # 走 `bl image generate` 子进程，凭据由 bl 自己解析：
-    #   export DASHSCOPE_API_KEY=sk-...   （优先，与 TTS 的 dashscope provider 同一个变量）
-    # 或者 bl auth login 一次，把凭据写进 ~/.bailian/config.json。
-    # 默认 wan2.6-t2i：定位是文生图，画面上不容易长出字。**不要换成
-    # qwen-image 系列**——它以文字渲染见长，实测会把中文标语、假图标条整版
-    # 画进底图（2026-10-28 A/B：同一句 prompt 下 qwen-image-3.0 出假标题）。
-    model: wan2.6-t2i
+    # 供应商（2026-11-25 切到 oneapi 网关，与对话/TTS 共用 ONEAPI_API_KEY）：
+    #   oneapi      —— 网关 /v1/images/generations，model: wan2.7-image。2026-11-25
+    #                  实测出图正常（1024x1024 PNG）。失败仍按既有契约静默降级成
+    #                  纯 CSS 模板封面，不影响出片与发布。回滚改回 bailian-cli。
+    #   bailian-cli —— 走 `bl image generate` 子进程，凭据由 bl 自己解析：
+    #                  export DASHSCOPE_API_KEY=sk-... 或 bl auth login。
+    # **不要换成 qwen-image 系列**——它以文字渲染见长，实测会把中文标语、假图标条
+    # 整版画进底图（2026-10-28 A/B：同一句 prompt 下 qwen-image-3.0 出假标题）。
+    provider: oneapi
+    model: wan2.7-image
+    # oneapi 专属：默认只发 OpenAI 标准四件套（model/prompt/n/size），extract_image
+    # 同时兼容 b64_json 与 url。response_format 显式给 b64_json 减少一跳下载。
+    options:
+      response_format: b64_json
+      send_seed: true
+      send_negative_prompt: true
     # cache_dir: 留空 → <output.dir>/cover-art；按 <ticker>/<size>-<digest> 缓存，
     # 命中即复用，同一支股票不会每次渲染都重新付费。
     cache_dir: ""

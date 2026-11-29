@@ -37,7 +37,8 @@ def test_factory_configuration_and_auth(flat):
         assert req.full_url==BASE_URL+'/chat/completions'
         assert req.get_header('Authorization')=='Bearer fixture-only-not-a-real-key'
         assert json.loads(req.data)['model']=='fixture-model'
-        assert timeout<=5
+        # socket 读超时有界即可；实际值随 SOCKET_READ_TIMEOUT，长剧本要覆盖生成静默期。
+        assert timeout<=OneAPIClient.SOCKET_READ_TIMEOUT
         return response({'choices':[{'message':{'content':'ok'}}]})
     client._urlopen=transport
     assert client.chat('system','message')=='ok'
@@ -48,6 +49,27 @@ def test_missing_key_stops_before_network(monkeypatch):
     monkeypatch.delenv('ONEAPI_API_KEY')
     with pytest.raises(OneAPIRequestError,match='CONFIG_MISSING'):
         OneAPIClient(urlopen=lambda *a,**k: pytest.fail('network')).models()
+
+
+def test_long_dialogue_timeout_is_not_clamped_to_60s():
+    # 2026-11-25 600185：长剧本生成实测 76s，旧代码把 300s 配置砍到 60s 必超时。
+    client = OneAPIClient('fixture', default_timeout=300, validate_model=False)
+    assert client.timeout == 300.0
+    # 上限仍有界：超大值被钳到 MAX_TIMEOUT。
+    assert OneAPIClient('fixture', default_timeout=9999).timeout == OneAPIClient.MAX_TIMEOUT
+
+
+def test_socket_read_timeout_covers_long_generation_silence():
+    # socket 读超时只管单次阻塞，必须大于网关生成期的静默时长（60s+）；
+    # 5s socket 超时曾先于总预算误触发（600185 实锤）。
+    seen = {}
+    def transport(req, timeout):
+        seen['socket'] = timeout
+        return response({'choices':[{'message':{'content':'ok'}}]})
+    client = OneAPIClient('fixture', default_timeout=300, urlopen=transport)
+    client.chat('system', 'message', timeout=300)
+    assert seen['socket'] == min(300.0, OneAPIClient.SOCKET_READ_TIMEOUT)
+    assert seen['socket'] > 60
 
 
 @pytest.mark.parametrize('status,body,code',[(401,{},'UPSTREAM_AUTH'),(403,{},'UPSTREAM_AUTH'),(429,{},'RATE_LIMITED'),(429,{'error':{'code':'insufficient_quota'}},'QUOTA_EXCEEDED'),(404,{'error':{'code':'model_not_found'}},'MODEL_UNAVAILABLE'),(500,{'error':{'message':'fixture-only-not-a-real-key'}},'UPSTREAM_ERROR')])
@@ -104,7 +126,7 @@ def test_transport_supervisor_times_out_without_replaying_or_exposing_key(monkey
     def timeout(argv,**kwargs):
         calls.append((argv,kwargs))
         assert 'fixture-only' not in repr(argv)+kwargs['input']
-        assert kwargs['timeout']<=60
+        assert kwargs['timeout']<=OneAPIClient.MAX_TIMEOUT
         raise subprocess.TimeoutExpired(argv,kwargs['timeout'])
     monkeypatch.setattr('subprocess.run',timeout)
     with pytest.raises(OneAPIRequestError) as err:OneAPIClient('fixture').chat('s','m')

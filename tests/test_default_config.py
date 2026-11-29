@@ -152,5 +152,7 @@ def test_ai_cover_defaults_are_opt_in_but_not_silently_expensive() -> None:
     ai = _config()["cover"]["ai"]
     assert ai["enabled"] == "auto"          # 没有凭据就静默关，不花钱也不报错
     assert ai["reuse"] == "ticker"          # 同一支股票复用一张底图
-    assert ai["model"] == "wan2.6-t2i"
+    # 2026-11-25 全链路切 oneapi 网关：封面走 wan2.7-image（原 bailian-cli + wan2.6-t2i）。
+    # 模型名锁在这里，防止被顺手换成 qwen-image 系列——那会把中文标语画进底图。
+    assert ai["model"] == "wan2.7-image"
     assert ai["cache_dir"] == ""            # 留空 → <output.dir>/cover-art

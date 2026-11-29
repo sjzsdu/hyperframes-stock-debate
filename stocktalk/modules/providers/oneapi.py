@@ -55,13 +55,21 @@ class NoRedirect(urllib.request.HTTPRedirectHandler):
 
 
 class OneAPIClient:
+    # 总预算上限。对话配置 dialogue.timeout_seconds=300，长剧本实测 76s（max_tokens=8000），
+    # 旧代码把 timeout 硬顶在 60s 会让正常剧本生成必超时（UPSTREAM_TIMEOUT，2026-11-25
+    # 600185 实锤）。上限给到 300s 与配置一致；仍是有界的，子进程硬 deadline 兜底。
+    MAX_TIMEOUT = 300.0
+    # 单次 socket 读的阻塞上限。长剧本生成期间网关可能 60s+ 不吐字节，socket 读超时
+    # 必须大于这个静默期，但要有界（防止单 read 无限挂住）；总预算由 deadline 控制。
+    SOCKET_READ_TIMEOUT = 90.0
+
     def __init__(self, model: str = "", *, base_url: str = BASE_URL, api_key_env: str = KEY_ENV,
                  urlopen: Callable[..., Any] | None = None, default_timeout: float = 60, validate_model: bool = False):
         if base_url.rstrip("/") != BASE_URL or api_key_env != KEY_ENV:
             raise OneAPIRequestError("CONFIG_INVALID")
         self.model, self.base_url, self.api_key_env = model, BASE_URL, KEY_ENV
         self._urlopen = urlopen
-        self.timeout = parse_timeout(default_timeout)
+        self.timeout = min(parse_timeout(default_timeout), self.MAX_TIMEOUT)
         self.validate_model = validate_model
         self._model_ids: list[str] | None = None
 
@@ -76,7 +84,9 @@ class OneAPIClient:
 
         def read():
             assert self._urlopen is not None
-            with self._urlopen(request, timeout=min(timeout, 5)) as response:
+            # socket 读超时只约束「单次 read 最多阻塞多久」，不能当总预算——长剧本
+            # 生成期网关会静默 60s+，5s socket 超时会先于 300s 总 deadline 误触发。
+            with self._urlopen(request, timeout=min(timeout, self.SOCKET_READ_TIMEOUT)) as response:
                 # Read incrementally so an upstream that trickles bytes cannot extend the budget.
                 body = bytearray()
                 while True:

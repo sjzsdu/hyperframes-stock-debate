@@ -171,6 +171,31 @@ def test_tts_writes_audio_and_maps_voice_and_speed(tmp_path: Path) -> None:
     assert payload["input"] == "第一句话"
 
 
+def test_tts_injects_emotion_tag_by_label_and_filters_unknown(tmp_path: Path) -> None:
+    """qwen-audio 情感标签：按 label 注入 text 开头，非法标签丢弃（2026-11-29）。"""
+    opener, calls = opener_returning(AUDIO)
+    provider = create_tts_provider(tts_config(
+        voice_map={"bull": "v-f", "bear": "v-m"},
+        emotion_tags={"bull": "excited", "bear": "serious", "narrator": "恶意标签"},
+        urlopen=opener))
+    provider.synthesize_lines([
+        tts_job(tmp_path, label="bull", out_path=tmp_path / "b.wav"),
+        tts_job(tmp_path, label="bear", out_path=tmp_path / "m.wav"),
+        tts_job(tmp_path, label="narrator", out_path=tmp_path / "n.wav"),
+    ])
+    assert json.loads(calls[0][0].data)["input"] == "[excited]第一句话"
+    assert json.loads(calls[1][0].data)["input"] == "[serious]第一句话"
+    assert json.loads(calls[2][0].data)["input"] == "第一句话"   # 非法标签被过滤
+
+
+def test_tts_without_emotion_tags_keeps_plain_text(tmp_path: Path) -> None:
+    """未配 emotion_tags 时不注入，保持平读（兼容旧行为/cosyvoice）。"""
+    opener, calls = opener_returning(AUDIO)
+    provider = create_tts_provider(tts_config(voice="alloy", urlopen=opener))
+    provider.synthesize_lines([tts_job(tmp_path)])
+    assert json.loads(calls[0][0].data)["input"] == "第一句话"
+
+
 def test_tts_falls_back_to_default_voice_and_strips_ssml(tmp_path: Path) -> None:
     opener, calls = opener_returning(AUDIO)
     provider = create_tts_provider(tts_config(voice="alloy", urlopen=opener))
