@@ -762,6 +762,10 @@ class SauPublisher:
         self.sau_executable = str(publish.get("sau_executable") or "")
         self.workdir = self.sau_dir if self.sau_dir.is_dir() else Path.cwd()
         self.accounts: dict[str, str] = dict(publish.get("accounts", {}) or {})
+        unified = str(publish.get("account") or "").strip()
+        if unified:
+            # 单一账号是所有入口的唯一真源；旧 accounts 按平台映射只作兼容。
+            self.accounts = {name: unified for name in PLATFORM_SPECS}
         self.headless = bool(publish.get("headless", True))
         self.timeout = float(publish.get("timeout_seconds", 900))
         self.check_timeout = float(publish.get("check_timeout_seconds", 120))

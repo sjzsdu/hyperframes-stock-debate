@@ -7,7 +7,7 @@
     <button type="button" class="view-tab active" data-view="tasks" role="tab" aria-selected="true">任务</button>
     <button type="button" class="view-tab" data-view="channels" role="tab" aria-selected="false">发布渠道 <span class="tab-count" id="channel-count" hidden></span></button>
   </nav>
-  <div class="topbar-actions"><button type="button" class="nav-create js-open-create" id="open-create">＋ 新建视频</button><span class="connection" id="connection">本机共享工作台</span></div>
+  <div class="topbar-actions"><label class="global-account">统一账号 <select id="global-account" aria-label="所有渠道统一账号"><option value="">读取中…</option></select></label><button type="button" class="nav-create js-open-create" id="open-create">＋ 新建视频</button><span class="connection" id="connection">本机共享工作台</span></div>
 </header>
 <main>
   <div class="intro"><div><p class="eyebrow" id="view-eyebrow">任务工作台</p><h1 id="view-title">先看结果，再决定下一步</h1><p class="muted" id="view-subtitle">{{ '桌面可生成与审阅，发布仍请用 Web。' if desktop else '失败的任务直接给出处置动作；成功任务在这里审阅与发布。' }}</p></div><span class="badge" id="view-badge">{{ '桌面 · 可生成' if desktop else '本机执行' }}</span></div>
@@ -78,7 +78,7 @@
 </dialog>
 
 <!-- 渠道就绪向导 -->
-<dialog id="channel-wizard" class="wizard"><form method="dialog"><button class="wizard-close" aria-label="关闭">×</button></form><div class="wizard-body"><p class="eyebrow">渠道就绪向导</p><h2 id="wizard-title">平台</h2><p class="wizard-state" id="wizard-state"></p><p class="wizard-summary" id="wizard-summary"></p><div class="wizard-step"><span class="step-no">1</span><div><h3>在当前账户下登录</h3><p id="wizard-command" class="command"></p><button type="button" class="secondary" id="copy-command">复制命令</button></div></div><div class="wizard-step"><span class="step-no">2</span><div><h3>回到页面复核</h3><p>登录完成后点下面的按钮，页面会重新读取状态。超时不代表失效，复核即可。</p><button type="button" id="wizard-recheck">重新检查状态</button></div></div><p class="wizard-note" id="wizard-note">发布主机需要有浏览器与微信；视频号可用免扫码快捷登录（Mac 微信在线时）。</p></div></dialog>
+<dialog id="channel-wizard" class="wizard"><form method="dialog"><button class="wizard-close" aria-label="关闭">×</button></form><div class="wizard-body"><p class="eyebrow">渠道就绪向导</p><h2 id="wizard-title">平台</h2><p class="wizard-state" id="wizard-state"></p><p class="wizard-summary" id="wizard-summary"></p><div class="wizard-step"><span class="step-no">1</span><div><h3>在网页上直接登录</h3><p>点「开始登录」，服务端会打开浏览器窗口，扫码或确认即可；全程在网页上完成，无需接触主机。视频号在 Mac 微信在线时支持免扫码快捷登录。</p><button type="button" class="secondary" id="wizard-login">开始登录</button><p id="wizard-login-status" class="hint" hidden></p></div></div><div class="wizard-step"><span class="step-no">2</span><div><h3>回到页面复核</h3><p>登录完成后页面会自动重新检查；也可以手动点下面的按钮。超时不代表失效，复核即可。</p><button type="button" id="wizard-recheck">重新检查状态</button></div></div><p class="wizard-note" id="wizard-note">登录由服务端代为执行，浏览器窗口出现在运行工作台的机器上。</p></div></dialog>
 
 <!-- 任务详情弹窗 -->
 <dialog id="task-dialog" class="task-dialog">
@@ -108,7 +108,7 @@
   <section class="detail-pane" data-pane="publish" hidden>
     <h3>发布报告</h3><div class="reports"></div>
     {% if not desktop %}
-    <form class="publish-form"><label>目标平台<select name="platform">{% for id, name in platforms.items() %}<option value="{{ id }}">{{ name }}</option>{% endfor %}</select></label><label>发布账号<select name="account"><option value="">默认账号</option></select></label><label>定时发布（留空立即）<input name="schedule" type="datetime-local"></label><label class="checkbox"><input type="checkbox" name="ai" checked>声明 AI 生成内容</label><label class="checkbox"><input type="checkbox" name="reviewed" required>已审阅成片、脚本与封面</label><div class="actions"><button type="button" class="secondary preflight">发布预检</button><button class="publish">确认发布</button></div><p class="hint publish-hint">补发只针对明确失败的平台。结果未知时请先核对远端，禁止重复提交。</p></form>
+    <form class="publish-form"><label>目标平台<select name="platform">{% for id, name in platforms.items() %}<option value="{{ id }}">{{ name }}</option>{% endfor %}</select></label><label>发布账号<span class="publish-account" id="publish-account">统一账号</span><input type="hidden" name="account" value=""></label><label>定时发布（留空立即）<input name="schedule" type="datetime-local"></label><label class="checkbox"><input type="checkbox" name="ai" checked>声明 AI 生成内容</label><label class="checkbox"><input type="checkbox" name="reviewed" required>已审阅成片、脚本与封面</label><div class="actions"><button type="button" class="secondary preflight">发布预检</button><button class="publish">确认发布</button></div><p class="hint publish-hint">补发只针对明确失败的平台。结果未知时请先核对远端，禁止重复提交。</p></form>
     {% endif %}
   </section>
 </template>

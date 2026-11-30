@@ -7,19 +7,19 @@
   interface Publication {id:string; platform:string; status:string; report?:{message:string}}
   interface VideoType {id:string; display_name:string; status:string}
   interface Diagnosis {code:string; title:string; summary:string; category:string; retryable:boolean; require_ack:boolean; actions:string[]}
-  interface Channel {id:string;label:string;state:string;message:string;account:string;accounts:string[];checked_at?:string;login_command?:string;next_action?:string}
+  interface Channel {id:string;label:string;state:string;message:string;checked_at?:string;next_action?:string}
   interface Selectors {
     'meta[name="csrf-token"]': HTMLMetaElement;
     '#type': HTMLSelectElement; '#filter-type':HTMLSelectElement; '#model':HTMLSelectElement;
     '#generate':HTMLButtonElement; '#previous':HTMLButtonElement; '#next':HTMLButtonElement;
     '#create-form':HTMLFormElement; '#filter-form':HTMLFormElement; '#param-fields':HTMLDivElement;
     '#detail-template':HTMLTemplateElement; '.publish-form':HTMLFormElement;
-    '#channel-list':HTMLDivElement; '#channel-wizard':HTMLDialogElement;
+    '#channel-list':HTMLDivElement; '#channel-wizard':HTMLDialogElement; '#global-account':HTMLSelectElement;
     '#check-channels':HTMLButtonElement; '#channel-count':HTMLSpanElement;
     '#view-title':HTMLHeadingElement; '#view-subtitle':HTMLParagraphElement; '#view-eyebrow':HTMLParagraphElement;
     '#channels-summary':HTMLParagraphElement; '#wizard-title':HTMLHeadingElement;
-    '#wizard-state':HTMLParagraphElement; '#wizard-summary':HTMLParagraphElement; '#wizard-command':HTMLParagraphElement;
-    '#copy-command':HTMLButtonElement; '#wizard-recheck':HTMLButtonElement;
+    '#wizard-state':HTMLParagraphElement; '#wizard-summary':HTMLParagraphElement;
+    '#wizard-login':HTMLButtonElement; '#wizard-login-status':HTMLParagraphElement; '#wizard-recheck':HTMLButtonElement;
     '#notice':HTMLDivElement; '#dialog-notice':HTMLDivElement; '#create-notice':HTMLDivElement;
     '#create-dialog':HTMLDialogElement; '#close-create':HTMLButtonElement;
     '#task-list':HTMLDivElement; '#task-stats':HTMLDivElement;
@@ -81,7 +81,7 @@
   // ── 工作区导航：一屏一件事，默认落在任务处置 ──────────────────────────
   const viewCopy:Record<string,{eyebrow:string;title:string;sub:string}> = {
     tasks:{eyebrow:"任务工作台",title:"先看结果，再决定下一步",sub:"失败的任务直接给出处置动作；成功任务在这里审阅与发布。"},
-    channels:{eyebrow:"发布准备",title:"渠道就绪，再谈发布",sub:"切换账号、查看登录态；未就绪的渠道点开就能按步骤处理。"},
+    channels:{eyebrow:"发布准备",title:"渠道就绪，再谈发布",sub:"所有渠道共用一个账号，在顶部切换；未就绪的渠道点开就能按步骤处理。"},
   };
   function setView(view:string) {
     for (const section of document.querySelectorAll<HTMLElement>(".view")) section.hidden = section.dataset.view !== view;
@@ -198,80 +198,102 @@
     catch(e) { $("#model").replaceChildren(new Option("模型清单不可用", "")); notice(message(e)); }
   }
 
-  // ── 渠道：账号切换 + 未就绪向导 ────────────────────────────────────
+  // ── 渠道：一个统一账号 + 未就绪向导 ────────────────────────────────
   let channels:Channel[] = [];
   const stateNames:Record<string,string> = {ready:"可发布",action_required:"待登录",unknown:"待核对",unchecked:"未检查",unavailable:"未就绪"};
-  const accountKey = (id:string) => "stocktalk.account."+id;
-  const chosenAccount = (channel:Channel) => localStorage.getItem(accountKey(channel.id)) || channel.account || "default";
+  const accountStorageKey = "stocktalk.account";
+  let unifiedAccount = localStorage.getItem(accountStorageKey) || "";
   let wizardChannel:Channel|null = null;
+  function syncAccountFields() {
+    const picker = $("#global-account");
+    picker.value = unifiedAccount;
+    picker.disabled = desktop;
+    const form = document.querySelector<HTMLFormElement>(".publish-form");
+    if (!form) return;
+    formField(form,"account").value = unifiedAccount;
+    const label = form.querySelector<HTMLElement>(".publish-account");
+    if (label) label.textContent = unifiedAccount || "统一账号";
+  }
   function openWizard(channel:Channel) {
     wizardChannel = channel;
-    const account = chosenAccount(channel);
     $("#wizard-title").textContent = channel.label;
-    $("#wizard-state").textContent = `${stateNames[channel.state] || channel.state} · 当前账号 ${account}`;
+    $("#wizard-state").textContent = `${stateNames[channel.state] || channel.state} · 统一账号 ${unifiedAccount}`;
     $("#wizard-state").dataset.state = channel.state;
     $("#wizard-summary").textContent = channel.next_action || channel.message;
-    // 多账户必须显式带 --account，否则 sau 登录写进 default，切换了也白切。
-    $("#wizard-command").textContent = account && account !== "default"
-      ? `sau ${channel.id} login --account ${account}`
-      : (channel.login_command || `sau ${channel.id} login`);
+    // 服务端缺 SAU 时登录按钮发不了，禁用并让摘要说明原因。
+    ($("#wizard-login") as HTMLButtonElement).disabled = channel.state === "unavailable";
+    const status = $("#wizard-login-status");
+    status.hidden = true; status.textContent = "";
     $("#channel-wizard").showModal();
   }
   async function checkChannels() {
     const button = $("#check-channels") as HTMLButtonElement;
     button.disabled = true; button.textContent = "检查中…";
-    try { notice(""); await api("/api/preflight",{platforms:channels.map(c=>c.id)}); await loadChannels(); }
+    try {
+      notice("");
+      const result = await api<{tool_ready:boolean;platforms:Record<string,{message:string}>}>("/api/preflight",
+        {platforms:channels.map(c=>c.id),account:unifiedAccount});
+      await loadChannels();
+      // 缺依赖是「查不了」，不是按钮报错：用中性提示说明下一步。
+      notice(result.tool_ready ? "" : "发布工具未就绪：服务端缺少 SAU，暂时无法检查或发起登录。");
+    }
     catch(e) { notice(message(e)); await loadChannels(); }
     finally { button.disabled = false; button.textContent = "检查登录状态"; }
   }
   async function loadChannels() {
-    const result = await api<{platforms:Channel[];tool_ready:boolean;checked_at?:string}>("/api/publish/status");
+    const query = unifiedAccount ? `?account=${encodeURIComponent(unifiedAccount)}` : "";
+    const result = await api<{platforms:Channel[];account:string;accounts:string[];tool_ready:boolean;checked_at?:string}>("/api/publish/status"+query);
     channels = result.platforms;
+    unifiedAccount = result.account;
+    localStorage.setItem(accountStorageKey, unifiedAccount);
+    const picker = $("#global-account");
+    picker.replaceChildren(...result.accounts.map(name=>new Option(name,name)));
+    picker.onchange = () => {
+      unifiedAccount = picker.value;
+      localStorage.setItem(accountStorageKey, unifiedAccount);
+      notice(`已切换统一账号 ${unifiedAccount}，所有渠道与发布都用这个账号。`);
+      loadChannels().catch(e=>notice(message(e)));
+    };
+    syncAccountFields();
     const area = $("#channel-list"); area.replaceChildren();
     const ready = channels.filter(c=>c.state==="ready").length;
-    $("#channels-summary").textContent = `已就绪 ${ready}/${channels.length} 个渠道 · 点卡片可切换账号或按步骤完成登录`;
+    $("#channels-summary").textContent = `已就绪 ${ready}/${channels.length} 个渠道 · 统一账号 ${unifiedAccount}；点卡片查看登录步骤`;
     const count = $("#channel-count"); count.textContent = String(ready); count.hidden = false;
-    if (!result.tool_ready) area.append(textNode("p","发布工具未安装：请先在发布主机配置外置 SAU。下方卡片可查看具体命令。","hint"));
+    if (!result.tool_ready) area.append(textNode("p","发布工具未就绪：服务端缺少 SAU，网页无法发起登录与检查；由部署管理员在服务端安装后回到本页复核。","hint"));
     for (const channel of channels) {
       const card = textNode("div","","channel"); card.dataset.state = channel.state;
       card.setAttribute("role","button"); card.tabIndex = 0;
       card.append(textNode("strong",channel.label),textNode("span",stateNames[channel.state] || channel.state,"badge"));
       card.append(textNode("small",channel.message));
-      const accountRow = textNode("div","","channel-account");
-      accountRow.append(textNode("span","账号"));
-      const select = document.createElement("select");
-      for (const name of channel.accounts) select.append(new Option(name,name));
-      select.value = chosenAccount(channel);
-      select.onchange = () => {
-        localStorage.setItem(accountKey(channel.id), select.value);
-        const form = document.querySelector<HTMLFormElement>(".publish-form");
-        if (form && formField(form,"platform").value === channel.id) formField(form,"account").value = select.value;
-        notice(`${channel.label} 已切换到账号 ${select.value}，发布时会使用这个账号。`);
-      };
-      select.onclick = (e) => e.stopPropagation();
-      accountRow.append(select); card.append(accountRow);
-      card.onclick = (e) => { if (e.target instanceof HTMLSelectElement) return; openWizard(channel); };
+      card.onclick = () => openWizard(channel);
       card.onkeydown = (e) => { if (e.key === "Enter" || e.key === " ") { e.preventDefault(); openWizard(channel); } };
       area.append(card);
-    }
-    const form = document.querySelector<HTMLFormElement>(".publish-form");
-    if (form) {
-      const select = formField(form,"account") as HTMLSelectElement;
-      const chosen = select.value;
-      select.replaceChildren(new Option("默认账号",""));
-      const active = channels.find(c=>c.id===formField(form,"platform").value);
-      for (const name of active?.accounts || []) select.append(new Option(name,name));
-      select.value = active ? (chosen && active.accounts.includes(chosen) ? chosen : chosenAccount(active)) : chosen;
     }
     if (wizardChannel) {
       const refreshed = channels.find(c=>c.id===wizardChannel?.id);
       if (refreshed) { wizardChannel = refreshed; openWizard(refreshed); }
     }
   }
-  $("#copy-command").onclick = async () => {
-    const command = $("#wizard-command").textContent;
-    try { await navigator.clipboard.writeText(command); notice(`已复制：${command}`); }
-    catch(e) { notice("复制失败，请手动选中命令复制。"); }
+  // 一键登录：服务端代执行 sau login，浏览器窗口弹在服务端；用户只扫码或确认。
+  $("#wizard-login").onclick = async () => {
+    if (!wizardChannel) return;
+    const button = $("#wizard-login") as HTMLButtonElement;
+    const status = $("#wizard-login-status");
+    button.disabled = true;
+    status.hidden = false;
+    status.textContent = "正在发起登录…请在弹出的浏览器窗口完成扫码或确认（最长约 5 分钟）。";
+    try {
+      const r = await api<{ok:boolean;message?:string;detail?:string}>("/api/publish/login",
+        {platform:wizardChannel.id,account:unifiedAccount});
+      if (r.ok) {
+        status.textContent = "登录成功，正在复核状态…";
+        await checkChannels();
+      } else {
+        status.textContent = `${r.message || "登录未成功"}${r.detail ? "：" + r.detail : ""}`;
+      }
+    }
+    catch(e) { status.textContent = message(e); }
+    finally { button.disabled = wizardChannel?.state === "unavailable"; }
   };
   $("#wizard-recheck").onclick = () => checkChannels().catch(e=>notice(message(e)));
 
@@ -378,18 +400,17 @@
       form.hidden=false;form.classList.toggle("locked",!canPublish);
       form.querySelectorAll<HTMLInputElement|HTMLSelectElement|HTMLButtonElement>("input,select,button").forEach(el=>{el.disabled=!canPublish;});
       d(".publish-hint").textContent=canPublish?"补发只针对明确失败的平台。结果未知时请先核对远端，禁止重复提交。":"成片生成成功后才能发布；这里先展示渠道与账号，方便提前准备。";
-      const platformSelect=formField(form,"platform");
-      const syncAccount=()=>{const select=formField(form,"account") as HTMLSelectElement;const chosen=select.value;const active=channels.find(c=>c.id===platformSelect.value);select.replaceChildren(new Option("默认账号",""));for(const name of active?.accounts||[])select.append(new Option(name,name));select.value=active ? (chosen && active.accounts.includes(chosen) ? chosen : chosenAccount(active)) : chosen;};
-      platformSelect.onchange=syncAccount;syncAccount();
+      syncAccountFields();
       form.onsubmit=e=>{e.preventDefault();submitPublication(id,formField(form,"platform").value);};
-      d(".preflight").onclick=async()=>{try{const r=await api<{platforms:Record<string,{message:string}>}>("/api/preflight",{platforms:[formField(form,"platform").value]});await loadChannels();notice(Object.values(r.platforms).map(p=>p.message).join("；"));}catch(e){notice(message(e));}};
+      d(".preflight").onclick=async()=>{try{const r=await api<{tool_ready:boolean;platforms:Record<string,{message:string}>}>("/api/preflight",{platforms:[formField(form,"platform").value],account:unifiedAccount});await loadChannels();notice(r.tool_ready ? Object.values(r.platforms).map(p=>p.message).join("；") : "发布工具未就绪：请在发布主机安装外置 SAU 后复核。");}catch(e){notice(message(e));}};
     }
     // 轮询重建详情时不要打断正在填写的发布表单或正在播放的视频。
     const body=$("#task-body");
     const prior=body.querySelector<HTMLFormElement>(".publish-form");
     if(prior && body.dataset.task===id && !desktop){
-      for(const name of ["platform","schedule","account"]) formField(d(".publish-form"),name).value=formField(prior,name).value;
+      for(const name of ["platform","schedule"]) formField(d(".publish-form"),name).value=formField(prior,name).value;
       for(const name of ["ai","reviewed"]) (formField(d(".publish-form"),name) as HTMLInputElement).checked=checked(prior,name);
+      syncAccountFields();
     }
     body.dataset.task=id; body.dataset.status=task.status;
     body.dataset.publications=JSON.stringify(pubs.publications.map(p=>[p.id,p.status]));

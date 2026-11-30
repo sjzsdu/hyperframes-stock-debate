@@ -10,7 +10,9 @@ import math
 from pathlib import Path
 import re
 import secrets
+import subprocess
 import sys
+import threading
 from uuid import uuid4
 
 from flask import Flask, abort, jsonify, render_template, request, send_file, session
@@ -93,12 +95,12 @@ FAILURE_PLAYBOOK = {
         "actions": ["调整「本期侧重」文案，去掉荐股或收益承诺措辞", "审查通过后作为新任务重新生成"]},
     "DEPENDENCY_MISSING": {
         "category": "dependency", "title": "发布工具未就绪", "retryable": False, "require_ack": False,
-        "summary": "服务主机没有可用的外置 SAU，发布链路无法执行。",
-        "actions": ["到「发布渠道」页查看具体诊断", "在有浏览器与微信的主机安装并登录 SAU"]},
+        "summary": "服务端没有可用的外置 SAU，登录与发布都无法在网页内发起。",
+        "actions": ["到「发布渠道」页查看具体诊断", "由部署管理员在服务端安装 SAU 后，回到页面点「开始登录」"]},
     "LOCAL_ACTION_REQUIRED": {
-        "category": "auth", "title": "需要本机登录", "retryable": False, "require_ack": False,
+        "category": "auth", "title": "需要登录", "retryable": False, "require_ack": False,
         "summary": "平台登录态失效或需要人工验证。",
-        "actions": ["到「发布渠道」页点开该平台，按就绪向导完成登录", "登录状态变绿后再补发"]},
+        "actions": ["到「发布渠道」页点开该平台，点「开始登录」", "在弹出的浏览器窗口完成扫码或确认，登录状态变绿后再补发"]},
 }
 DEFAULT_PLAYBOOK = {
     "category": "other", "title": "任务未完成", "retryable": True, "require_ack": False,
@@ -383,28 +385,63 @@ def create_app(config=None, *, root=Path(".platform"), origin="http://127.0.0.1:
         # Never execute generated project/review HTML as same-origin application code.
         return send_file(path, as_attachment=path.suffix.lower() not in (".mp4", ".png", ".jpg", ".wav", ".mp3"))
 
-    def account_options(platform):
-        """平台可用账户 = 配置过的 + cookie 目录里实际存在的，去重。"""
-        configured = config.get("publish", {}).get("accounts", {}).get(platform, "default")
-        accounts = [configured] if configured else ["default"]
-        cookie_dir = Path(config.get("publish", {}).get("sau_dir") or (Path.home() / ".local/share/stocktalk/sau")) / "cookies"
-        if cookie_dir.is_dir():
-            for path in cookie_dir.glob(f"{platform}_*.json"):
-                name = path.stem[len(platform) + 1:]
-                if name and name not in accounts:
-                    accounts.append(name)
-        return accounts
+    def unified_account(requested=None):
+        """工作台只有一个账号；旧的 publish.accounts 只在没有单一账号时兜底读取。
+
+        多账号时代已经过去：即使旧配置按平台写了不同名字，也只取唯一值，
+        否则一律回落到 default，避免「看起来统一、实际各发各的」。
+        """
+        publish = config.get("publish", {}) or {}
+        raw = requested or publish.get("account")
+        if not raw:
+            legacy = [str(v) for v in (publish.get("accounts") or {}).values() if v]
+            raw = legacy[0] if legacy and len(set(legacy)) == 1 else None
+        name = str(raw or "default")
+        if not re.fullmatch(r"[A-Za-z0-9_-]{1,64}", name):
+            raise ValueError("统一账号名只能包含字母、数字、下划线和连字符")
+        return name
+
+    def publisher_config(account):
+        """发布器仍按平台读 accounts；把统一账号写进每个平台，保持 CLI 行为不变。"""
+        cfg = deepcopy(config)
+        publish = cfg.setdefault("publish", {})
+        publish["account"] = account
+        publish["accounts"] = {p: account for p in PLATFORM_LABELS}
+        return cfg
+
+    def cookie_accounts():
+        """所有启用平台都有 cookie 的账号名；空集合表示 cookie 目录还不存在。"""
+        publish = config.get("publish", {}) or {}
+        enabled = publish.get("platforms") or list(PLATFORM_LABELS)
+        cookie_dir = Path(publish.get("sau_dir") or (Path.home() / ".local/share/stocktalk/sau")) / "cookies"
+        if not cookie_dir.is_dir():
+            return set()
+        per_platform = []
+        for platform in enabled:
+            names = {path.stem[len(platform) + 1:] for path in cookie_dir.glob(f"{platform}_*.json")
+                     if path.stem.startswith(platform + "_") and re.fullmatch(r"[A-Za-z0-9_-]{1,64}", path.stem[len(platform) + 1:])}
+            per_platform.append(names)
+        return set.intersection(*per_platform) if per_platform else set()
+
+    def account_options(account):
+        """统一账号候选：当前账号 + 所有已启用平台都已有 cookie 的账号。"""
+        options = [account]
+        for name in sorted(cookie_accounts()):
+            if name not in options:
+                options.append(name)
+        return options
 
     @app.get("/api/publish/status")
     def publish_status():
-        """渠道、账户与登录态，供工作台常驻展示；探活结果走缓存，不在此处同步跑。"""
-        publisher = publisher_factory(deepcopy(config))
+        """渠道与登录态；账号是全局的，探活结果按账号缓存，不在此处同步跑。"""
+        account = unified_account(request.args.get("account"))
+        publisher = publisher_factory(publisher_config(account))
         try:
             publisher._require_sau()
             tool_ready = True
         except Exception:
             tool_ready = False
-        probe = app.extensions.get("probe", {})
+        probe = app.extensions.get("probe", {}) if app.extensions.get("probe_account") == account else {}
         platforms = []
         for platform, label in PLATFORM_LABELS.items():
             result = probe.get(platform) or {}
@@ -418,44 +455,119 @@ def create_app(config=None, *, root=Path(".platform"), origin="http://127.0.0.1:
                 state, message = "action_required", "需要重新登录"
             else:
                 state, message = "unchecked", "尚未探活"
+            suffix = f" --account {account}" if account != "default" else ""
             platforms.append({
                 "id": platform, "label": label, "state": state,
                 "message": result.get("detail") or message,
-                "account": config.get("publish", {}).get("accounts", {}).get(platform, "default"),
-                "accounts": account_options(platform),
                 "checked_at": result.get("checked_at"),
-                "login_command": f"sau {platform} login",
+                "login_command": f"sau {platform} login" + suffix,
                 "next_action": {
-                    "unavailable": "在服务主机安装外置 SAU，并配置 publish.sau_dir / sau_executable",
-                    "action_required": f"在服务主机执行 sau {platform} login 完成登录",
-                    "unknown": "探活超时不等于登录失效，点「重新检查」复核",
+                    "unavailable": "服务端未安装发布工具（SAU），网页无法发起登录；需在部署环境安装后再复核",
+                    "action_required": "点「开始登录」，在服务端弹出的浏览器窗口里扫码或确认即可，无需接触主机",
+                    "unknown": "探活超时不等于登录失效，点「检查登录状态」复核",
                     "unchecked": "点「检查登录状态」做一次探活",
                     "ready": "无需操作，可以发布",
                 }[state],
             })
-        return jsonify(platforms=platforms, tool_ready=tool_ready,
-                       checked_at=app.extensions.get("probe_checked_at"))
+        return jsonify(platforms=platforms, account=account, accounts=account_options(account),
+                       tool_ready=tool_ready, checked_at=app.extensions.get("probe_checked_at"))
 
     @app.post("/api/preflight")
     def preflight():
         from datetime import datetime, timezone
-        data = request.get_json()
-        selected = data.get("platforms") if isinstance(data, dict) else None
+        data = request.get_json(silent=True) or {}
+        if not isinstance(data, dict):
+            raise ValueError("请求体必须是对象")
+        selected = data.get("platforms")
         if not isinstance(selected, list) or not selected or any(p not in PLATFORM_LABELS for p in selected):
             raise ValueError("请选择支持的平台")
-        publisher = publisher_factory(deepcopy(config))
+        account = unified_account(data.get("account"))
+        publisher = publisher_factory(publisher_config(account))
+        stamp = datetime.now(timezone.utc).isoformat()
+        probe = app.extensions.setdefault("probe", {})
+        if app.extensions.get("probe_account") != account:
+            probe.clear()
+        app.extensions["probe_account"] = account
         try:
             publisher._require_sau()
-            checks = publisher.check_platforms(selected)
-            stamp = datetime.now(timezone.utc).isoformat()
-            probe = app.extensions.setdefault("probe", {})
-            for platform, result in checks.items():
-                probe[platform] = {**result, "checked_at": stamp}
+        except Exception as exc:
+            # 缺依赖是「查不了」，不是接口故障：返回结构化结果让渠道卡片显示未就绪，
+            # 别再抛 503 把整页变成一个红色错误条。
+            detail = f"发布工具未就绪：{exc}"
+            for platform in selected:
+                probe[platform] = {"ok": False, "timed_out": False, "detail": detail, "checked_at": stamp}
             app.extensions["probe_checked_at"] = stamp
-            return jsonify(platforms={p: {"ok": bool(r["ok"]), "code": "READY" if r["ok"] else "LOCAL_ACTION_REQUIRED",
-                                 "message": "可发布" if r["ok"] else "请在服务主机执行 sau 平台 login/check"} for p, r in checks.items()})
-        except Exception:
-            return jsonify(error={"code": "DEPENDENCY_MISSING", "message": "请在服务主机安装外置 SAU，配置 publish.sau_dir/sau_executable"}), 503
+            return jsonify(tool_ready=False, account=account,
+                           platforms={p: {"ok": False, "code": "DEPENDENCY_MISSING",
+                                          "message": "服务主机没有可用的外置 SAU；安装并配置 publish.sau_dir/sau_executable 后再复核"}
+                                      for p in selected})
+        checks = publisher.check_platforms(selected)
+        for platform, result in checks.items():
+            probe[platform] = {**result, "checked_at": stamp}
+        app.extensions["probe_checked_at"] = stamp
+        return jsonify(tool_ready=True, account=account,
+                       platforms={p: {"ok": bool(r["ok"]), "code": "READY" if r["ok"] else "LOCAL_ACTION_REQUIRED",
+                                      "message": "可发布" if r["ok"] else "需要登录：点开渠道卡片，用「开始登录」在浏览器窗口完成扫码"}
+                                  for p, r in checks.items()})
+
+    LOGIN_TIMEOUT_SECONDS = 300.0
+
+    @app.post("/api/publish/login")
+    def publish_login():
+        """网页一键登录：服务端代为执行 ``sau <platform> login``。
+
+        Web 用户接触不到服务主机，向导里不再提供要手动敲的命令——
+        登录由服务进程发起，浏览器窗口开在服务端（本机部署即弹在用户面前），
+        用户只负责扫码或确认。非 default 账号必须显式带 --account，
+        否则 sau 会把登录写进 default，切换了也白切。
+        """
+        data = request.get_json(silent=True) or {}
+        if not isinstance(data, dict):
+            raise ValueError("请求体必须是对象")
+        platform = data.get("platform")
+        if platform not in PLATFORM_LABELS:
+            raise ValueError("请选择支持的平台")
+        account = unified_account(data.get("account"))
+        publisher = publisher_factory(publisher_config(account))
+        try:
+            sau = publisher._require_sau()
+        except Exception as exc:
+            # 缺工具同样是「发不了」而非接口故障：返回结构化结果，
+            # 前端据此禁用登录按钮并说明原因，不再把整页刷成报错。
+            return jsonify(tool_ready=False, ok=False, code="DEPENDENCY_MISSING",
+                           account=account,
+                           message="服务端没有可用的发布工具（SAU），无法发起登录",
+                           detail=str(exc))
+        lock = app.extensions.setdefault("login_lock", threading.Lock())
+        if not lock.acquire(blocking=False):
+            raise Conflict("已有登录流程正在进行，请等它结束后再试")
+        try:
+            command = [sau, platform, "login", "--account", account]
+            try:
+                completed = subprocess.run(
+                    command, cwd=getattr(publisher, "workdir", None) or Path.cwd(),
+                    text=True, encoding="utf-8", errors="replace",
+                    # stdin 置空：sau 拿不到 tty 会改走 verify_code.txt 路径，
+                    # 不会卡在自己的 input() 上等一个没人看的提示符。
+                    stdin=subprocess.DEVNULL, capture_output=True,
+                    timeout=LOGIN_TIMEOUT_SECONDS)
+            except subprocess.TimeoutExpired:
+                return jsonify(tool_ready=True, ok=False, account=account,
+                               message=f"登录超时（{LOGIN_TIMEOUT_SECONDS:g}s 未完成）——"
+                                       "浏览器窗口可能仍在等待扫码，请关闭后重试")
+            except (OSError, subprocess.SubprocessError) as exc:
+                return jsonify(tool_ready=True, ok=False, account=account,
+                               message=f"登录进程启动失败：{exc}")
+            ok = completed.returncode == 0
+            if ok:
+                # 登录态变了，该平台旧探活结论作废；前端成功后会立即重新预检。
+                app.extensions.get("probe", {}).pop(platform, None)
+            detail = ((completed.stdout or "") + (completed.stderr or "")).strip()
+            return jsonify(tool_ready=True, ok=ok, account=account,
+                           detail=detail[-300:] or ("登录成功" if ok else "登录未成功"),
+                           message="登录成功" if ok else "登录未成功，请重试或查看详情")
+        finally:
+            lock.release()
 
     @app.route("/api/tasks/<task_id>/publications", methods=["GET", "POST"])
     def publications(task_id):
@@ -470,18 +582,18 @@ def create_app(config=None, *, root=Path(".platform"), origin="http://127.0.0.1:
         platform = data.get("platform")
         if platform not in PLATFORM_LABELS or data.get("reviewed") is not True or type(data.get("ai_declaration")) is not bool:
             raise ValueError("请选择平台，并确认已审阅成片及 AI 声明")
-        requested = data.get("account")
-        if requested is not None and (not isinstance(requested, str) or not re.fullmatch(r"[A-Za-z0-9_-]{1,64}", requested)):
-            raise ValueError("账户名只能包含字母、数字、下划线和连字符")
+        if "account" in data and not isinstance(data["account"], (str, type(None))):
+            raise ValueError("账户名只能是字符串")
         if task["result"].get("approved_script", {}).get("type_compliance", {}).get("ai_declaration") and not data["ai_declaration"]:
             raise ValueError("此类型要求声明 AI 生成内容")
         schedule = data.get("schedule") or None
         if schedule is not None:
             from stocktalk.modules.publisher import parse_publish_at
             schedule = parse_publish_at(str(schedule).replace("T", " "))
-        account = requested or str(config.get("publish", {}).get("accounts", {}).get(platform, "default"))
-        if account not in account_options(platform):
-            raise ValueError("该账户在此平台没有已登录的 cookie，请先在服务主机登录")
+        account = unified_account(data.get("account"))
+        logged_in = cookie_accounts()
+        if logged_in and account not in logged_in:
+            raise ValueError("该账户还没有全部渠道的已登录 cookie，请先在服务主机逐平台登录")
         options = {"schedule": schedule, "ai_declaration": data["ai_declaration"],
                    "canvas": config.get("publish", {}).get("platform_canvas", {}).get(platform, task["result"]["canvas"])}
         publication_id = store.publish(task_id, platform, account, options, data.get("retry_of"))

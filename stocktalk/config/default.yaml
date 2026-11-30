@@ -287,8 +287,10 @@ topics:
 # 多平台自动发布（基于 social-auto-upload 的浏览器自动化）。
 # 首次使用需逐平台人工扫码登录一次（cookie 会保存）:
 #   在外置 publish.sau_dir 内运行 .venv/bin/sau <platform> login
-# --account 可省略（默认 default）；多账号才需要显式传 --account <名字>。
-# accounts 里每个平台对应一个账号名；headless=true 时上传在后台浏览器执行。
+# --account 可省略（默认 default）；换账号时先逐平台登录同一个账号名。
+# 所有渠道共用一个账号：Web 工作台在顶部切换，CLI/守护读这里的 account。
+# 旧配置的 accounts 按平台映射只作兼容（各平台同名时仍可读取），不要再新增。
+# headless=true 时上传在后台浏览器执行。
 publish:
   # 已开通的发布渠道。未登录或 cookie 失效的平台会在发布前预检时被跳过并提示。
   # 小红书 2026-10-07 移出（用户决定）。PLATFORM_SPECS 能力保留，加回只需把
@@ -299,14 +301,8 @@ publish:
   # 真人口播）或申诉成功再考虑。注：成功页判定 "**/publish/success?**" 也可能
   # 已随改版失效（内容管理页 /content/content 已 404 → /new/note-manager）。
   platforms: [douyin, bilibili, kuaishou, tencent, baijiahao]
-  # 各平台账号名（对应 sau login --account 时的命名）。
-  accounts:
-    douyin: default
-    bilibili: default
-    kuaishou: default
-    xiaohongshu: default
-    tencent: default
-    baijiahao: default
+  # 统一账号名（对应 sau login --account 时的命名），所有渠道都用这一个。
+  account: default
   headless: true
   # AI 生成声明。财经内容不标注 AI 会被限流甚至取消变现资格。快手与小红书走
   # --ai-content-label 通道，选项文案由这里传给上传器（文案若随站点改版变化，

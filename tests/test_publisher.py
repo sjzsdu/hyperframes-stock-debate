@@ -146,6 +146,13 @@ def _publisher(tmp_path: Path, commands: list[list[str]]) -> SauPublisher:
     return publisher
 
 
+def test_unified_account_overrides_legacy_per_platform_accounts() -> None:
+    publisher = SauPublisher({"publish": {
+        "account": "main", "accounts": {"douyin": "old", "bilibili": "old"}}})
+    assert publisher.accounts["douyin"] == publisher.accounts["bilibili"] == "main"
+    assert set(publisher.accounts.values()) == {"main"}
+
+
 def test_publish_builds_sau_commands_for_all_platforms(tmp_path: Path) -> None:
     commands: list[list[str]] = []
     publisher = _publisher(tmp_path, commands)

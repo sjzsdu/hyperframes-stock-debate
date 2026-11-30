@@ -191,17 +191,137 @@ def test_duration_override_writes_both_dialogue_layers():
     assert config['dialogue']['arc'] == 'crack'
 
 
-def test_publish_status_reports_accounts_without_side_effects(app):
+def test_publish_status_reports_one_shared_account_without_side_effects(app):
     client = app.test_client()
     result = client.get("/api/publish/status", base_url=ORIGIN)
     assert result.status_code == 200
     data = result.json
     assert {p["id"] for p in data["platforms"]} == set(PLATFORM_LABELS)
+    assert data["account"] == "default" and "default" in data["accounts"]
     for item in data["platforms"]:
-        assert item["account"] == "default"
-        assert "default" in item["accounts"]
+        assert "account" not in item and "accounts" not in item
+        assert item["login_command"] == f"sau {item['id']} login"
         assert item["state"] in {"ready", "action_required", "unknown", "unchecked", "unavailable"}
     assert data["checked_at"] is None
+
+
+def test_preflight_without_sau_returns_status_instead_of_error(app):
+    """缺外置工具是「查不了」，不是接口故障：返回可操作状态，不再抛 503。"""
+
+    class NoSau:
+        def __init__(self, config):
+            self.config = config
+
+        def _require_sau(self):
+            raise RuntimeError("sau CLI not found")
+
+        def check_platforms(self, platforms):
+            raise AssertionError("缺工具时不应执行探活")
+
+    local = create_app({}, root=app.extensions["store"].root,
+                       models=lambda: ["fixture-model"], publisher_factory=NoSau)
+    local.config["TESTING"] = True
+    client, headers = browser(local)
+    response = client.post("/api/preflight", base_url=ORIGIN, headers=headers,
+                           json={"platforms": ["bilibili"], "account": "main"})
+    assert response.status_code == 200
+    assert response.json["tool_ready"] is False and response.json["account"] == "main"
+    assert response.json["platforms"]["bilibili"]["code"] == "DEPENDENCY_MISSING"
+    status = client.get("/api/publish/status?account=main", base_url=ORIGIN).json
+    assert status["account"] == "main" and status["tool_ready"] is False
+    assert all(p["state"] == "unavailable" for p in status["platforms"])
+
+
+def test_web_login_runs_sau_and_invalidates_probe(tmp_path):
+    """网页一键登录：服务端代执行 sau login，成功后旧探活结论作废。"""
+    config = load_config()
+    config["video_types_dir"] = str(Path(__file__).resolve().parents[1] / "examples/video_types")
+    config["publish"]["sau_dir"] = str(tmp_path)
+    bin_dir = tmp_path / ".venv" / "bin"
+    bin_dir.mkdir(parents=True)
+    fake = bin_dir / "sau"
+    fake.write_text("#!/bin/sh\necho args:$*\nexit 0\n")
+    fake.chmod(0o755)
+    local = create_app(config, root=tmp_path / "platform", models=lambda: ["fixture-model"])
+    local.config["TESTING"] = True
+    client, headers = browser(local)
+    local.extensions["probe"] = {"douyin": {"ok": False, "checked_at": "stale"}}
+    local.extensions["probe_account"] = "default"
+    response = client.post("/api/publish/login", base_url=ORIGIN, headers=headers,
+                           json={"platform": "douyin", "account": "main"})
+    assert response.status_code == 200
+    assert response.json["ok"] is True and response.json["tool_ready"] is True
+    assert response.json["account"] == "main"
+    # 非 default 账号必须显式带 --account，否则登录写进 default，切换了也白切。
+    assert response.json["detail"] == "args:douyin login --account main"
+    assert "douyin" not in local.extensions["probe"]
+
+
+def test_web_login_without_sau_returns_structured_result(app):
+    """服务端缺工具时返回可读状态，不把登录按钮变成红色报错。"""
+
+    class NoSau:
+        def __init__(self, config):
+            self.config = config
+
+        def _require_sau(self):
+            raise RuntimeError("sau CLI not found")
+
+    local = create_app({}, root=app.extensions["store"].root,
+                       models=lambda: ["fixture-model"], publisher_factory=NoSau)
+    local.config["TESTING"] = True
+    client, headers = browser(local)
+    response = client.post("/api/publish/login", base_url=ORIGIN, headers=headers,
+                           json={"platform": "bilibili"})
+    assert response.status_code == 200
+    assert response.json["tool_ready"] is False and response.json["ok"] is False
+    assert response.json["code"] == "DEPENDENCY_MISSING"
+
+
+def test_web_login_rejects_unknown_platform_and_concurrent_runs(app):
+    import threading
+    client, headers = browser(app)
+    assert client.post("/api/publish/login", base_url=ORIGIN, headers=headers,
+                       json={"platform": "wechat"}).status_code == 400
+    lock = threading.Lock()
+    lock.acquire()
+    app.extensions["login_lock"] = lock
+    busy = client.post("/api/publish/login", base_url=ORIGIN, headers=headers,
+                       json={"platform": "bilibili"})
+    assert busy.status_code == 409
+    lock.release()
+
+
+def test_account_is_shared_across_all_channels(app):
+    """切换账号只需一次：状态、登录命令和预检都带同一个账号。"""
+    seen = []
+
+    class RecordingPublisher(DemoPublisher):
+        def __init__(self, config):
+            super().__init__(config)
+            seen.append(config["publish"]["accounts"])
+
+    local = create_app({"publish": {"account": "main", "platforms": ["douyin", "bilibili"]}},
+                       root=app.extensions["store"].root, publisher_factory=RecordingPublisher)
+    client, headers = browser(local)
+    status = client.get("/api/publish/status", base_url=ORIGIN).json
+    assert status["account"] == "main"
+    assert all(p["login_command"].endswith("login --account main") for p in status["platforms"])
+    client.post("/api/preflight", base_url=ORIGIN, headers=headers,
+                json={"platforms": ["douyin", "bilibili"], "account": "main"})
+    assert seen and all(set(accounts.values()) == {"main"} for accounts in seen)
+
+
+def test_one_global_account_picker_for_all_channels(app):
+    client, _ = browser(app)
+    page = client.get("/", base_url=ORIGIN).data
+    assert b'id="global-account"' in page
+    assert page.count(b'name="account"') == 1
+    assert b'<input type="hidden" name="account"' in page
+    # 登录是网页按钮（服务端代执行），不再向用户展示要手动敲的命令。
+    assert b'id="wizard-login"' in page and b'id="copy-command"' not in page
+    source = (Path(__file__).resolve().parents[1] / "frontend/workbench.ts").read_text(encoding="utf-8")
+    assert "stocktalk.account." not in source  # 不再按渠道各存一份账号
 
 
 def test_param_specs_include_help_text(app):
@@ -248,14 +368,42 @@ def test_publish_status_carries_login_guidance(app):
         assert item["next_action"]
 
 
-def test_publication_accepts_explicit_account(app):
-    client, headers = browser(app)
+def app_with_cookies(tmp_path, accounts):
+    """隔离的 cookie 目录：所有渠道都登录了 accounts 里的账号。"""
+    config = load_config()
+    config["video_types_dir"] = str(Path(__file__).resolve().parents[1] / "examples/video_types")
+    config["publish"]["sau_dir"] = str(tmp_path)
+    cookies = tmp_path / "cookies"
+    cookies.mkdir()
+    for platform in config["publish"]["platforms"]:
+        for account in accounts:
+            (cookies / f"{platform}_{account}.json").write_text("{}")
+    local = create_app(config, root=tmp_path / "platform", models=lambda: ["fixture-model"],
+                       publisher_factory=DemoPublisher, pipeline_factory=DemoPipeline)
+    local.config["TESTING"] = True
+    return local
+
+
+def test_publication_uses_shared_account_from_request(tmp_path):
+    local = app_with_cookies(tmp_path, ["main"])
+    client, headers = browser(local)
     task_id = submit(client, headers).json["id"]
-    assert app.extensions["worker"].once()
+    assert local.extensions["worker"].once()
     headers["Idempotency-Key"] = "account-choice"
     created = client.post(f"/api/tasks/{task_id}/publications", base_url=ORIGIN, headers=headers,
                           json={"platform": "bilibili", "account": "main", "reviewed": True, "ai_declaration": True})
-    # 未登录过 main 账户时必须拒绝，不能悄悄回落到 default。
+    assert created.status_code == 202
+    assert client.get(f"/api/tasks/{task_id}/publications", base_url=ORIGIN).json["publications"][0]["account"] == "main"
+
+
+def test_publication_rejects_account_without_cookies(tmp_path):
+    local = app_with_cookies(tmp_path, ["default"])
+    client, headers = browser(local)
+    task_id = submit(client, headers).json["id"]
+    assert local.extensions["worker"].once()
+    created = client.post(f"/api/tasks/{task_id}/publications", base_url=ORIGIN, headers=headers,
+                          json={"platform": "bilibili", "account": "main", "reviewed": True, "ai_declaration": True})
+    # 已有 cookie 目录时，未登录过的账号必须被拒绝，不能悄悄回落到 default。
     assert created.status_code == 400
     assert "cookie" in created.json["error"]["message"]
 

@@ -9,7 +9,7 @@ import threading
 from typing import Any
 
 from stocktalk.modules.providers.oneapi import OneAPIRequestError
-from stocktalk.modules.publisher import SauPublisher
+from stocktalk.modules.publisher import PLATFORM_LABELS, SauPublisher
 from stocktalk.pipeline import Pipeline
 from .store import Store
 
@@ -77,8 +77,9 @@ class Worker:
         options = publication["options"]
         platform = publication["platform"]
         publish_config = config.setdefault("publish", {})
-        # 账户随发布记录走，不能回落到任务快照里的旧默认值（多账户必须精确）。
-        publish_config.setdefault("accounts", {})[platform] = publication["account"]
+        # 账户随发布记录走，且所有渠道统一用它；不能回落到任务快照里的旧默认值。
+        publish_config.setdefault("accounts", {}).update(
+            {name: publication["account"] for name in PLATFORM_LABELS})
         labels = publish_config.get("ai_content_label", {})
         configured_label = labels.get(platform, "AI生成") if isinstance(labels, dict) else labels
         publish_config["ai_content_label"] = {platform: configured_label if options["ai_declaration"] else ""}
