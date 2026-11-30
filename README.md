@@ -853,7 +853,7 @@ output:
 ├── scripts/                       # verify_platform|verify_types|verify_errors、export_sau_runtime，及 _ 前缀一次性 A/B 实验
 ├── runtime/sau-requirements.txt   # 外置 SAU 快照的补充依赖（export_sau_runtime.py 写入安装指令）
 ├── runtime/sau-runtime.Dockerfile # 外置 SAU 运行时镜像 sjzsdu/stock-video-sau
-├── runtime/sau_login_bridge.py    # 登录桥：SAU 事件 → stdout JSON 行（二维码/短信/结果）
+├── runtime/sau_login_bridge.py    # 登录桥：SAU 事件 → stdout JSON 行（二维码/短信/结果）；容器非 editable 安装时按 STOCKTALK_APP_DIR（默认 /app）兜底解析
 ├── runtime/BROWSER_LIBS.md        # 浏览器系统库对照清单（主镜像负责 apt 依赖）
 ├── docs/platform-validation.md    # 首版本机实施验证记录
 ├── evidence/                      # 验收原始产物（截图 / JSON，29 项，被 ACCEPTANCE 引用）

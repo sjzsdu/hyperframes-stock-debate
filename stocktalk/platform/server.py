@@ -7,6 +7,7 @@ from copy import deepcopy
 import fcntl
 import json
 import math
+import os
 from pathlib import Path
 import re
 import secrets
@@ -27,6 +28,28 @@ from .store import Conflict, Store
 from .worker import Worker
 
 API_VERSION = 1
+
+# 镜像里是 pip install .[web] 非 editable 安装：server.py 位于 site-packages，
+# 从 __file__ 反推只能拿到 site-packages/，桥脚本实际在 /app/runtime。
+# 保留源码树优先（源码/editable 场景行为不变），容器路径作兜底；
+# STOCKTALK_APP_DIR 允许覆盖容器应用根目录，便于测试与非标准部署。
+APP_DIR = Path(os.environ.get("STOCKTALK_APP_DIR", "/app"))
+
+
+def _login_bridge_candidates() -> tuple[Path, ...]:
+    """按优先级返回登录桥脚本的所有候选路径。"""
+    app_dir = Path(os.environ.get("STOCKTALK_APP_DIR") or str(APP_DIR))
+    return (
+        Path(__file__).resolve().parents[2] / "runtime" / "sau_login_bridge.py",
+        app_dir / "runtime" / "sau_login_bridge.py",
+    )
+
+
+def _login_bridge_path() -> Path:
+    """选中第一个存在的候选；都不存在时返回源码树路径（报错信息可点名）。"""
+    candidates = _login_bridge_candidates()
+    return next((path for path in candidates if path.is_file()), candidates[0])
+
 
 # 网关清单混着 embedding / TTS / 生图 / VL 模型，它们的 id 不能拿去跑对话。
 # 线上事故：默认选中数组第一个 `chat`，每次生成都 UPSTREAM_TIMEOUT。
@@ -657,8 +680,7 @@ def create_app(config=None, *, root=Path(".platform"), origin="http://127.0.0.1:
         if executable.is_absolute() and executable.name == "sau":
             # 与 sau_executable 同一个 venv，避免桥脚本和发布器读到两套 SAU。
             python_exe = executable.with_name("python")
-        bridge = Path(__file__).resolve().parents[2] / "runtime" / "sau_login_bridge.py"
-        return sau_dir, python_exe, bridge
+        return sau_dir, python_exe, _login_bridge_path()
 
     @app.post("/api/publish/login")
     def publish_login():
@@ -687,10 +709,13 @@ def create_app(config=None, *, root=Path(".platform"), origin="http://127.0.0.1:
                            detail=str(exc))
         sau_dir, python_exe, bridge = _login_runtime(publisher, sau)
         if not python_exe.is_file() or not bridge.is_file():
+            # 线上排查必须看到「实际找过哪里」：只报 python 路径会把人误导到 SAU venv，
+            # 真正的坑是 site-packages 里没有 runtime/ 而 /app/runtime 有。
+            checked = "；".join(str(path) for path in _login_bridge_candidates())
             return jsonify(tool_ready=False, ok=False, code="DEPENDENCY_MISSING",
                            account=account,
                            message="外置 SAU 运行时缺少登录桥或 venv python，无法发起网页登录",
-                           detail=str(python_exe))
+                           detail=f"python: {python_exe}；桥候选路径: {checked}")
         lock = app.extensions.setdefault("login_lock", threading.Lock())
         if not lock.acquire(blocking=False):
             raise Conflict("已有登录流程正在进行，请等它结束后再试")

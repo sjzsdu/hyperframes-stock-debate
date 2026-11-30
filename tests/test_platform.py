@@ -7,6 +7,7 @@ import shutil
 
 import pytest
 
+import stocktalk.platform.server as server_module
 from stocktalk.platform.demo import DemoPipeline, DemoPublisher
 from stocktalk.platform.desktop import viewer_url
 from stocktalk.platform.server import create_app, dialogue_models
@@ -426,6 +427,76 @@ def test_web_login_streams_qrcode_and_success(tmp_path):
     assert success["platform"] == "douyin" and success["account"] == "main"
     # 登录态变了，该账号旧探活结论作废。
     assert "douyin" not in local.extensions["probe"]
+
+
+def test_login_bridge_path_resolves_installed_layout(tmp_path, monkeypatch):
+    """模拟 pip 非 editable 安装：源码树候选不存在，桥脚本在 $STOCKTALK_APP_DIR/runtime。"""
+    installed = tmp_path / "venv" / "lib" / "python3.12" / "site-packages" / "stocktalk" / "platform" / "server.py"
+    installed.parent.mkdir(parents=True)
+    monkeypatch.setattr(server_module, "__file__", str(installed))
+    app_dir = tmp_path / "app"
+    bridge = app_dir / "runtime" / "sau_login_bridge.py"
+    bridge.parent.mkdir(parents=True)
+    bridge.write_text("# installed bridge\n")
+    monkeypatch.setenv("STOCKTALK_APP_DIR", str(app_dir))
+    assert server_module._login_bridge_path() == bridge
+    assert server_module._login_bridge_candidates() == (
+        tmp_path / "venv" / "lib" / "python3.12" / "site-packages" / "runtime" / "sau_login_bridge.py",
+        bridge,
+    )
+
+
+def test_login_bridge_path_falls_back_to_source_tree(tmp_path, monkeypatch):
+    """两个候选都不存在时退回源码树路径，错误信息能点名它。"""
+    installed = tmp_path / "venv" / "site-packages" / "stocktalk" / "platform" / "server.py"
+    monkeypatch.setattr(server_module, "__file__", str(installed))
+    app_dir = tmp_path / "empty-app"
+    app_dir.mkdir()
+    monkeypatch.setenv("STOCKTALK_APP_DIR", str(app_dir))
+    source = tmp_path / "venv" / "site-packages" / "runtime" / "sau_login_bridge.py"
+    assert server_module._login_bridge_path() == source
+    assert not source.is_file()
+
+
+def test_web_login_uses_installed_app_bridge(tmp_path, monkeypatch):
+    """已安装布局下真正发起登录：必须解析到 $STOCKTALK_APP_DIR 里的桥。"""
+    script = (f'echo \'{{"event":"qrcode","path":"{tmp_path}/qr.png"}}\'\n'
+              'sleep 1\n'
+              'echo \'{"event":"success"}\'\n')
+    local, _, _ = login_app(tmp_path, script)
+    client, headers = browser(local)
+    installed = tmp_path / "venv" / "site-packages" / "stocktalk" / "platform" / "server.py"
+    monkeypatch.setattr(server_module, "__file__", str(installed))
+    app_dir = tmp_path / "app"
+    bridge = app_dir / "runtime" / "sau_login_bridge.py"
+    bridge.parent.mkdir(parents=True)
+    bridge.write_text("# installed bridge\n")
+    monkeypatch.setenv("STOCKTALK_APP_DIR", str(app_dir))
+    response = client.post("/api/publish/login", base_url=ORIGIN, headers=headers,
+                           json={"platform": "douyin"})
+    assert response.status_code == 202 and response.json["tool_ready"] is True
+    session_id = response.json["session_id"]
+    assert wait_state(client, session_id, "qrcode")["qrcode"].startswith("data:image/png;base64,")
+    assert wait_state(client, session_id, "success")["detail"] == "登录成功，正在复核状态…"
+
+
+def test_web_login_missing_bridge_detail_lists_candidates(tmp_path, monkeypatch):
+    local, _, _ = login_app(tmp_path, 'echo \'{"event":"success"}\'\n')
+    client, headers = browser(local)
+    # app 建好后再切到「已安装」布局，避免 __file__ 影响模板/静态目录定位。
+    installed = tmp_path / "venv" / "site-packages" / "stocktalk" / "platform" / "server.py"
+    monkeypatch.setattr(server_module, "__file__", str(installed))
+    app_dir = tmp_path / "empty-app"
+    app_dir.mkdir()
+    monkeypatch.setenv("STOCKTALK_APP_DIR", str(app_dir))
+    response = client.post("/api/publish/login", base_url=ORIGIN, headers=headers,
+                           json={"platform": "douyin"})
+    assert response.status_code == 200
+    assert response.json["code"] == "DEPENDENCY_MISSING" and response.json["tool_ready"] is False
+    detail = response.json["detail"]
+    assert str(tmp_path / "venv" / "site-packages" / "runtime" / "sau_login_bridge.py") in detail
+    assert str(app_dir / "runtime" / "sau_login_bridge.py") in detail
+    assert str(tmp_path / "sau" / ".venv" / "bin" / "python") in detail
 
 
 def test_web_login_without_sau_returns_structured_result(app):
