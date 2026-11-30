@@ -27,6 +27,9 @@
     const csrf = $('meta[name="csrf-token"]').content;
     let selected = null, offset = 0, busy = false, pendingKey = null;
     let currentPane = "overview";
+    // 参数标签与类型由 /api/params 下发：详情弹窗的摘要、提交时的类型转换都复用它们，
+    // 以后增减参数不必再来前端改两处硬编码映射。
+    let paramLabels = {}, paramKinds = {};
     const statusNames = { queued: "排队中", running: "生成中", succeeded: "待审阅", failed: "失败", interrupted: "已中断", pending: "等待发布", submitting: "发布中", action_required: "需要本机操作", outcome_unknown: "结果待核对" };
     const humanError = (error) => error ? (error.message || error.code || "未知错误") : "";
     const localTime = (iso) => { const d = new Date(iso); return Number.isNaN(d.getTime()) ? iso : d.toLocaleString("zh-CN", { hour12: false }); };
@@ -135,61 +138,158 @@
         if (Object.keys(result.diagnostics).length)
             notice("部分类型声明无效，请检查服务配置：" + Object.keys(result.diagnostics).join("、"));
     }
+    function currentParamValues() {
+        // 切换视频类型会重拉参数并重建控件：同名参数保留用户已经填过的值，
+        // 否则改一次类型就把「本期侧重」这类输入全清了，很不像人用的界面。
+        const saved = {};
+        $("#param-fields").querySelectorAll('[name^="param_"]').forEach(el => {
+            const name = el.name.slice(6);
+            if (el instanceof HTMLInputElement && el.type === "checkbox") {
+                if (String(el.checked) !== el.dataset.default)
+                    saved[name] = el.checked;
+            }
+            else if (el.value !== el.dataset.default) {
+                saved[name] = el.value;
+            }
+        });
+        return saved;
+    }
+    function paramField(spec, saved) {
+        // 三个固定槽位：标题 / 控件 / 脚注。任何类型的参数都占满三行，
+        // 网格里同一行的控件与脚注才会严丝合缝地对齐。
+        const field = textNode("div", "", "param-field");
+        const head = textNode("label", "", "param-head");
+        head.htmlFor = "param_" + spec.name;
+        head.append(textNode("span", spec.label, "param-label"));
+        if (spec.help) {
+            const mark = textNode("span", "?", "help-mark");
+            mark.tabIndex = 0;
+            head.append(mark, textNode("small", spec.help, "param-help"));
+        }
+        field.append(head);
+        let control;
+        let note = "留空使用默认值";
+        if (spec.kind === "select") {
+            const select = document.createElement("select");
+            for (const choice of spec.choices || [])
+                select.append(new Option(choice.label, choice.value));
+            select.value = String(spec.value ?? "");
+            control = select;
+            note = "默认：" + (select.selectedOptions[0]?.text || "自动");
+        }
+        else if (spec.kind === "checkbox") {
+            const input = document.createElement("input");
+            input.type = "checkbox";
+            input.checked = Boolean(spec.value);
+            control = input;
+            note = "默认：" + (input.checked ? "开启" : "关闭");
+        }
+        else if (spec.kind === "number") {
+            const input = document.createElement("input");
+            input.type = "number";
+            input.min = String(spec.min);
+            input.max = String(spec.max);
+            input.step = "1";
+            input.value = String(spec.value ?? spec.min);
+            control = input;
+            note = `范围 ${spec.min}–${spec.max} · 默认 ${input.value}`;
+        }
+        else {
+            const textarea = document.createElement("textarea");
+            textarea.rows = 3;
+            textarea.maxLength = spec.max_length || 2000;
+            textarea.value = String(spec.value ?? "");
+            control = textarea;
+            note = `最多 ${spec.max_length || 2000} 字 · 可留空`;
+        }
+        control.id = "param_" + spec.name;
+        control.name = "param_" + spec.name;
+        // 记下这一形态的默认值：切换类型时只保留用户真正改过的输入，没动过的
+        // 字段要换成新类型的默认值（否则独白会带着对辩的 80 字，脚注却写 220）。
+        control.dataset.default = control instanceof HTMLInputElement && control.type === "checkbox"
+            ? String(control.checked) : control.value;
+        const wrap = textNode("div", "", "param-control");
+        if (spec.kind === "checkbox") {
+            const row = textNode("label", "", "param-switch");
+            row.append(control, textNode("span", "", "switch-text"));
+            wrap.append(row);
+        }
+        else
+            wrap.append(control);
+        if (spec.name in saved) {
+            const prev = saved[spec.name];
+            if (control instanceof HTMLInputElement && control.type === "checkbox")
+                control.checked = Boolean(prev);
+            else if (typeof prev === "string") {
+                if (control instanceof HTMLSelectElement) {
+                    // 跨形态时选项可能不同，只回填仍然存在的选项。
+                    for (let i = 0; i < control.options.length; i++)
+                        if (control.options[i].value === prev) {
+                            control.value = prev;
+                            break;
+                        }
+                }
+                else if (control instanceof HTMLInputElement && control.type === "number"
+                    && spec.min !== undefined && spec.max !== undefined) {
+                    // 数字范围随形态变（对辩 30–150 字 → 独白 80–300 字）：旧值要夹进新范围，
+                    // 不该让一个填过的 200 字在切到对辩后提交即被拒。
+                    const n = Number(prev);
+                    if (Number.isFinite(n))
+                        control.value = String(Math.min(spec.max, Math.max(spec.min, n)));
+                }
+                else
+                    control.value = prev;
+            }
+        }
+        field.append(wrap, textNode("small", note, "param-note"));
+        return field;
+    }
+    function paramGrid(specs, saved) {
+        const grid = textNode("div", "", "param-fields");
+        for (const spec of specs)
+            grid.append(paramField(spec, saved));
+        return grid;
+    }
     async function loadParams(typeId) {
         const area = $("#param-fields");
         if (!typeId) {
             area.replaceChildren(textNode("p", "没有可用的视频类型。", "hint"));
             return;
         }
+        const saved = currentParamValues();
         try {
             const result = await api("/api/params?type_id=" + encodeURIComponent(typeId));
+            paramLabels = result.labels || {};
+            paramKinds = {};
+            for (const spec of result.params)
+                paramKinds[spec.name] = spec.kind;
+            const core = result.params.filter(s => !s.advanced), advanced = result.params.filter(s => s.advanced);
+            const groups = result.groups || [];
             area.replaceChildren();
-            for (const spec of result.params) {
-                const label = textNode("label", "", "param-field");
-                const title = textNode("span", spec.label);
-                if (spec.help) {
-                    const mark = textNode("span", "?", "help-mark");
-                    mark.tabIndex = 0;
-                    title.append(mark);
-                    label.append(textNode("small", spec.help, "param-help"));
+            for (const group of groups) {
+                const inGroup = core.filter(s => s.group === group.id);
+                if (!inGroup.length)
+                    continue;
+                const section = textNode("section", "", "param-group");
+                section.append(textNode("h3", group.label, "param-group-title"), paramGrid(inGroup, saved));
+                area.append(section);
+            }
+            if (advanced.length) {
+                const details = textNode("details", "", "param-advanced");
+                const summary = textNode("summary", "", "param-advanced-summary");
+                summary.append(textNode("span", "进阶设置"), textNode("span", `${advanced.length} 项 · 一般用默认值即可`, "hint"));
+                details.append(summary);
+                const body = textNode("div", "", "param-advanced-body");
+                for (const group of groups) {
+                    const inGroup = advanced.filter(s => s.group === group.id);
+                    if (!inGroup.length)
+                        continue;
+                    const section = textNode("section", "", "param-group");
+                    section.append(textNode("h3", group.label, "param-group-title"), paramGrid(inGroup, saved));
+                    body.append(section);
                 }
-                label.append(title);
-                let control;
-                if (spec.kind === "select") {
-                    const select = document.createElement("select");
-                    for (const choice of spec.choices || [])
-                        select.append(new Option(choice.label, choice.value));
-                    select.value = String(spec.value ?? "");
-                    control = select;
-                }
-                else if (spec.kind === "checkbox") {
-                    const input = document.createElement("input");
-                    input.type = "checkbox";
-                    input.checked = Boolean(spec.value);
-                    control = input;
-                }
-                else if (spec.kind === "number") {
-                    const input = document.createElement("input");
-                    input.type = "number";
-                    input.min = String(spec.min);
-                    input.max = String(spec.max);
-                    input.step = "1";
-                    input.value = String(spec.value ?? spec.min);
-                    control = input;
-                }
-                else {
-                    const textarea = document.createElement("textarea");
-                    textarea.rows = 3;
-                    textarea.maxLength = spec.max_length || 2000;
-                    textarea.value = String(spec.value ?? "");
-                    control = textarea;
-                }
-                control.name = "param_" + spec.name;
-                const bound = spec.kind === "number" ? `${spec.min}–${spec.max}` : (spec.kind === "text" ? `最多 ${spec.max_length} 字` : "");
-                if (bound)
-                    label.append(textNode("small", bound));
-                label.append(control);
-                area.append(label);
+                details.append(body);
+                area.append(details);
             }
         }
         catch (e) {
@@ -454,9 +554,8 @@
         }
         if (!script)
             d(".script").textContent = task.status === "running" ? "正在生成脚本与媒体，请稍候…" : "暂无可审阅脚本。";
-        const paramNames = { arc: "骨架", duration_minutes: "时长", max_line_chars: "单轮字数", message: "本期侧重", canvas: "画幅", risk_exchange: "风险口播", news_limit: "资讯" };
         const chosen = task.params || {};
-        const summary = Object.keys(chosen).length ? Object.entries(chosen).map(([key, value]) => `${paramNames[key] || key} ${typeof value === "boolean" ? (value ? "开" : "关") : value}`).join(" · ") : "全部使用默认值";
+        const summary = Object.keys(chosen).length ? Object.entries(chosen).map(([key, value]) => `${paramLabels[key] || key} ${typeof value === "boolean" ? (value ? "开" : "关") : value}`).join(" · ") : "全部使用默认值";
         for (const [key, value] of [["视频类型", task.type_id], ["对话模型", task.model], ["画幅", task.result?.canvas || "等待生成"], ["本次参数", summary], ["当前阶段", task.stage]])
             d(".metadata").append(textNode("dt", key), textNode("dd", value || ""));
         for (const artifact of task.artifacts) {
@@ -552,8 +651,9 @@
                     params[key.slice(6)] = value;
             for (const box of form.querySelectorAll('input[type="checkbox"][name^="param_"]'))
                 params[box.name.slice(6)] = box.checked;
-            for (const key of ["duration_minutes", "max_line_chars", "news_limit"])
-                if (key in params)
+            // 数字参数按 /api/params 下发的 kind 转，以后新增数字参数不必再来改这行。
+            for (const [key, kind] of Object.entries(paramKinds))
+                if (kind === "number" && key in params)
                     params[key] = Number(params[key]);
             data.params = params;
             const fingerprint = JSON.stringify(data);

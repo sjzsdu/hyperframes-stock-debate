@@ -45,29 +45,70 @@ def dialogue_models(ids):
     return result
 
 
-# 生成参数白名单：只暴露已经存在的配置路径。数据真源（require_company_data）、
-# 合规声明（compliance_defaults）、供应商与凭据一律不上页面——这些不是偏好，是红线。
-# 时长边界还会按视频类型声明（type.yaml）再收紧，防止 UI 发出契约外的任务。
+# ── 生成参数：按视频形态动态 ───────────────────────────────────────────────
+# PARAM_SPECS 是「可暴露的生成变量」定义库：每一项都对应流水线里真实被读取的
+# 配置路径（见 apply_params），不是摆设。数据真源(require_company_data)、合规
+# 声明、供应商与凭据、模型（另有下拉）依旧不上页面——这些不是偏好，是红线。
+#
+# STRATEGY_LAYOUT 决定每种形态暴露哪些字段：对辩有「短交锋 / 片尾接力 / 抖音
+# 快评版」，独白没有第二个人可接话，这些开关就不该出现。同一字段的默认值、
+# 范围、选项还会按类型契约（type.yaml）与 bind_type 后的生效配置重新派生，
+# 于是切一次类型，用户看到的就是另一组真正会生效的控制项。
+PARAM_GROUPS = (("script", "剧本"), ("visual", "画面与封面"),
+                ("data", "素材"), ("publish", "发布"))
+
 ARC_LABELS = {"auto": "自动（按数据挑）", "mainline": "六层主线", "crack": "裂痕式",
               "customer": "客户视角", "annual": "年报逐条", "peers": "同行对比",
               "deep_dive": "深度拆解"}
 
 PARAM_SPECS = {
-    "arc": {"label": "叙事骨架", "kind": "select",
-            "help": "决定剧本的推进方式。自动会按本期数据挑最合适的骨架；手动选定后按固定结构写。选项随视频类型变化。"},
-    "duration_minutes": {"label": "目标时长（分钟）", "kind": "number",
-                         "help": "成片的目标长度，受视频类型契约限制。时长只影响剧本生成，最终成片可能有几十秒偏差。"},
-    "max_line_chars": {"label": "单轮字数上限", "kind": "number",
-                       "help": "每一轮对白的字数上限。数值越小交锋越快、字幕越短；独白类型建议调大。"},
-    "message": {"label": "本期侧重", "kind": "text", "max_length": 2000,
+    "arc": {"label": "叙事骨架", "kind": "select", "group": "script",
+            "help": "决定剧本的推进方式。自动会按本期数据挑最合适的骨架；选项随视频类型变化，对辩与独白的骨架不通用。"},
+    "duration_minutes": {"label": "目标时长（分钟）", "kind": "number", "group": "script",
+                         "help": "成片的目标长度，上下限由该视频类型的契约决定。时长只影响剧本生成，最终成片可能有几十秒偏差。"},
+    "max_line_chars": {"label": "单轮字数上限", "kind": "number", "group": "script",
+                       "help": "每一轮台词的字数上限。对辩要短交锋（默认 80），独白是连讲的长段落（默认 220），范围也随类型变。"},
+    "message": {"label": "本期侧重", "kind": "text", "max_length": 2000, "group": "script",
                 "help": "写给编剧的选材说明，例如「重点讲毛利率与现金流的背离」。只影响选题角度，不会编造数字。"},
-    "canvas": {"label": "画幅", "kind": "select", "choices": [
-        ("horizontal", "横版 1920×1080"), ("vertical", "竖版 1080×1920")],
-        "help": "横版适合桌面与 B 站，竖版适合抖音/视频号。发布时可再按平台单独覆盖。"},
-    "risk_exchange": {"label": "片尾风险提示口播", "kind": "checkbox",
-                      "help": "是否在口播里接力念风险提示。关闭只影响口播，画面的合规提示三处仍然保留。"},
-    "news_limit": {"label": "资讯条数", "kind": "number",
+    "canvas": {"label": "画幅", "kind": "select", "group": "visual",
+               "choices": [("horizontal", "横版 1920×1080"), ("vertical", "竖版 1080×1920")],
+               "help": "横版适合桌面与 B 站，竖版适合抖音/视频号。发布时可再按平台单独覆盖。"},
+    "news_limit": {"label": "资讯条数", "kind": "number", "group": "data",
                    "help": "剧本「资讯拍」引用的真实新闻条数。设为 0 则不插资讯拍，骨架会自动跳过。"},
+    "risk_exchange": {"label": "片尾风险提示口播", "kind": "checkbox", "group": "script",
+                      "help": "两人一人一句接力念风险提示，只有对辩形态有第二个说话人。关闭只影响口播，画面的合规提示三处仍然保留。"},
+    "short_line_chars": {"label": "短回应字数上限", "kind": "number", "group": "script", "advanced": True,
+                         "help": "「嗯」「有道理」「但是——」这类短回应的判定阈值（对辩特有）。命中的轮次不重画画面图板。"},
+    "temperature": {"label": "发挥温度", "kind": "select", "group": "script", "advanced": True,
+                    "choices": [("0.6", "0.6 严谨克制"), ("0.8", "0.8 均衡（默认）"),
+                                ("1.0", "1.0 活泼"), ("1.2", "1.2 发散")],
+                    "help": "剧本生成模型的采样温度。越高越容易出意外但也可能跑偏，改坏了选回 0.8 即可。"},
+    "max_tokens": {"label": "剧本长度上限", "kind": "number", "group": "script", "advanced": True,
+                   "help": "单次剧本生成的 token 预算（默认 8000）。长片或轮次多时可调大，太小会被截断。"},
+    "opening_gate": {"label": "开场防套话", "kind": "checkbox", "group": "script", "advanced": True,
+                     "help": "开场命中口头禅、hook 未过或与近几期同款句式时，自动换写法重生成一次。"},
+    "subtitles": {"label": "画面字幕", "kind": "select", "group": "visual", "advanced": True,
+                  "choices": [("line", "单行轮播（默认）"), ("full", "整句整块"), ("off", "不显示，交给平台")],
+                  "help": "单行轮播把整句按标点切成片段逐条显示，主画面不会被字幕顶上移；横竖两版保持一致。"},
+    "cover_style": {"label": "封面版式", "kind": "select", "group": "visual", "advanced": True,
+                    "choices": [("auto", "跟随内容形态（默认）"), ("debate", "多空对话"), ("monologue", "单人独白版")],
+                    "help": "自动会按本期形态选封面版式；写死可让整个账号统一观感。"},
+    "news_days": {"label": "资讯时间窗（天）", "kind": "number", "group": "data", "advanced": True,
+                  "help": "只取最近 N 天的真实资讯，0 表示不限时间。与「资讯条数」一起决定资讯拍的取材范围。"},
+    "short_form_enabled": {"label": "抖音快评版", "kind": "checkbox", "group": "publish", "advanced": True,
+                           "help": "对辩片专属：把开场钩子、最狠交锋与收束剪成 60-90 秒单独发抖音，台词与配音复用正片。"},
+    "short_form_max_seconds": {"label": "快评版时长上限（秒）", "kind": "number", "group": "publish", "advanced": True,
+                               "help": "快评版的目标秒数上限。正片本来就在预算内时不另出片，抖音直接发正片。"},
+}
+
+# 形态 → 暴露哪些参数（顺序即页面顺序）。对辩比独白多 4 项：短回应、片尾接力、
+# 抖音快评版开关与时长——都是「有两个说话人」才成立的机制，独白不该看到。
+STRATEGY_LAYOUT = {
+    "debate": ("arc", "duration_minutes", "max_line_chars", "message", "canvas", "news_limit",
+               "risk_exchange", "short_line_chars", "temperature", "max_tokens", "opening_gate",
+               "subtitles", "cover_style", "news_days", "short_form_enabled", "short_form_max_seconds"),
+    "monologue": ("arc", "duration_minutes", "max_line_chars", "message", "canvas", "news_limit",
+                  "temperature", "max_tokens", "opening_gate", "subtitles", "cover_style", "news_days"),
 }
 
 # 失败任务不是一句错误码就完了：告诉用户发生了什么、能不能重试、下一步做什么。
@@ -127,28 +168,85 @@ def _param_bounds(name, video_type):
     if name == "duration_minutes":
         duration = video_type.declaration["duration"]
         return max(1, math.ceil(duration["min_seconds"] / 60)), max(1, duration["max_seconds"] // 60)
-    if name == "max_line_chars":
-        return 20, 220
-    if name == "news_limit":
-        return 0, 20
-    return None
+    # 生成器会硬性校验 30 <= max_line_chars <= (独白 300 / 对辩 150)；
+    # UI 再按形态收窄成各自合适的区间，避免发出去才被拒。
+    bounds = {
+        "max_line_chars": (30, 150) if video_type.strategy == "debate" else (80, 300),
+        "short_line_chars": (5, 60),
+        "max_tokens": (2000, 16000),
+        "news_limit": (0, 20),
+        "news_days": (0, 30),
+        "short_form_max_seconds": (60, 180),
+    }
+    return bounds.get(name)
+
+
+def _effective_config(video_type, config):
+    """页面默认值必须等于任务真正吃到的默认值。
+
+    创建任务走的是 deepcopy(config) → 写 type_id → bind_type → apply_params；
+    这里复刻前两步：自定义类型的 type.yaml 额度/骨架会经 bind_type 注入，
+    内置 debate/monologue 则沿用 default.yaml。不这么做，「行情速览」这种
+    1 分钟类型会在页面上显示 5 分钟的默认时长。
+    """
+    effective = deepcopy(config)
+    effective.setdefault("dialogue", {})["type_id"] = video_type.id
+    bind_type(effective)
+    return effective
+
+
+def _dialogue_values(video_type, effective):
+    """复刻 DialogueGenerator.__init__ 的额度合并规则。
+
+    独白形态会用 dialogue.monologue / MONOLOGUE_DEFAULTS 覆盖顶层，顶层
+    max_line_chars=80 会被静默忽略。不复刻这一层，独白页面显示 80 字，
+    生成器实际按 220 字写——参数就成了摆设。
+    """
+    from stocktalk.modules.dialogue_generator import MONOLOGUE_DEFAULTS
+    source = dict(effective.get("dialogue", {}))
+    mono = video_type.strategy == "monologue"
+    overrides = dict(source.get("monologue") or {}) if mono else {}
+    merged = dict(MONOLOGUE_DEFAULTS) if mono else {}
+    merged.update({k: v for k, v in overrides.items() if v not in (None, "")})
+    merged.update({k: v for k, v in source.items()
+                   if k not in ("monologue", "format")
+                   and (not mono or k not in MONOLOGUE_DEFAULTS)})
+    return merged
 
 
 def param_specs(video_type, config):
-    """把白名单规格 + 当前生效值交给页面，前端据此渲染控件，不硬编码字段。"""
-    dialogue = config.get("dialogue", {})
+    """按视频形态返回这一组参数：字段集合、默认值、范围、选项全部动态。"""
+    effective = _effective_config(video_type, config)
+    d = _dialogue_values(video_type, effective)
+    video = effective.get("video", {}) or {}
+    cover = effective.get("cover", {}) or {}
+    stock = effective.get("stock_data", {}) or {}
+    short = (effective.get("publish", {}) or {}).get("short_form", {}) or {}
     current = {
-        "arc": dialogue.get("arc", "auto"),
-        "duration_minutes": max(1, round(dialogue.get("max_duration_seconds", 300) / 60)),
-        "max_line_chars": dialogue.get("max_line_chars", 80),
-        "message": dialogue.get("message", ""),
-        "canvas": config.get("video", {}).get("canvas", "horizontal"),
-        "risk_exchange": dialogue.get("risk_exchange", False),
-        "news_limit": config.get("stock_data", {}).get("news_limit", 12),
+        "arc": d.get("arc", "auto"),
+        "duration_minutes": max(1, round(d.get("max_duration_seconds", 300) / 60)),
+        "max_line_chars": d.get("max_line_chars", 80),
+        "short_line_chars": d.get("short_line_chars", 20),
+        # temperature 是下拉，值用字符串才能和 option.value 对上；写入时再转 float。
+        "temperature": f'{float(d.get("temperature", 0.8)):g}',
+        "max_tokens": d.get("max_tokens", 8000),
+        "message": d.get("message", "") or "",
+        "opening_gate": str(d.get("opening_gate", True)).lower() not in ("false", "0", "no", ""),
+        "risk_exchange": d.get("risk_exchange", True) not in (False, "", None, "false", "0"),
+        "canvas": video.get("canvas", "horizontal"),
+        "subtitles": video.get("subtitles", "line"),
+        "cover_style": cover.get("style", "auto"),
+        "news_limit": stock.get("news_limit", 12),
+        "news_days": stock.get("news_days", 0),
+        "short_form_enabled": bool(short.get("enabled", True)),
+        "short_form_max_seconds": int(short.get("max_seconds", 88)),
     }
     result = []
-    for name, spec in PARAM_SPECS.items():
-        item = {"name": name, "label": spec["label"], "kind": spec["kind"], "help": spec["help"]}
+    for name in STRATEGY_LAYOUT.get(video_type.strategy, ()):
+        spec = PARAM_SPECS[name]
+        item = {"name": name, "label": spec["label"], "kind": spec["kind"],
+                "help": spec["help"], "group": spec["group"],
+                "advanced": bool(spec.get("advanced"))}
         if spec["kind"] == "select":
             item["choices"] = [{"value": value, "label": label} for value, label in _param_choices(name, video_type)]
         bounds = _param_bounds(name, video_type)
@@ -166,9 +264,10 @@ def validate_params(params, video_type):
         return {}
     if not isinstance(params, dict):
         raise ValueError("params 必须是对象")
-    unknown = set(params) - set(PARAM_SPECS)
+    allowed = set(STRATEGY_LAYOUT.get(video_type.strategy, ()))
+    unknown = set(params) - allowed
     if unknown:
-        raise ValueError("不支持的生成参数：" + "、".join(sorted(unknown)))
+        raise ValueError("当前视频类型不支持的生成参数：" + "、".join(sorted(unknown)))
     result = {}
     for name, raw in params.items():
         spec = PARAM_SPECS[name]
@@ -176,6 +275,8 @@ def validate_params(params, video_type):
         if kind == "select":
             if not isinstance(raw, str) or raw not in {value for value, _ in _param_choices(name, video_type)}:
                 raise ValueError(f"{name}: 取值不在允许范围内")
+            if name == "temperature":
+                raw = float(raw)
         elif kind == "number":
             if isinstance(raw, bool) or not isinstance(raw, int):
                 raise ValueError(f"{name}: 需要整数")
@@ -194,7 +295,11 @@ def validate_params(params, video_type):
 
 
 def apply_params(config, params):
-    """在 bind_type 之后调用：用户显式选择的参数优先于类型默认值。"""
+    """在 bind_type 之后调用：用户显式选择的参数优先于类型默认值。
+
+    每个分支都写进流水线真正读取的路径（见 pipeline / dialogue_generator /
+    hyperframes_builder / cover / tts）。没有消费点的变量不许进白名单。
+    """
     dialogue = config.setdefault("dialogue", {})
     for name, value in params.items():
         if name == "arc":
@@ -204,16 +309,24 @@ def apply_params(config, params):
             dialogue.update(min_duration_seconds=seconds, max_duration_seconds=seconds)
             # 独白层有自己的额度，只写顶层会被它盖掉（CLI 的已知坑）。
             dialogue.setdefault("monologue", {}).update(min_duration_seconds=seconds, max_duration_seconds=seconds)
-        elif name == "max_line_chars":
-            dialogue["max_line_chars"] = value
-        elif name == "message":
-            dialogue["message"] = value
+        elif name in ("max_line_chars", "short_line_chars", "max_tokens", "temperature",
+                      "opening_gate", "message"):
+            dialogue[name] = value
+            # 独白形态会忽略顶层 max_line_chars，必须同时写 monologue 层才生效。
+            if name == "max_line_chars":
+                dialogue.setdefault("monologue", {})[name] = value
         elif name == "risk_exchange":
             dialogue["risk_exchange"] = value
-        elif name == "canvas":
-            config.setdefault("video", {})["canvas"] = value
-        elif name == "news_limit":
-            config.setdefault("stock_data", {})["news_limit"] = value
+            dialogue.setdefault("monologue", {})["risk_exchange"] = value
+        elif name in ("canvas", "subtitles"):
+            config.setdefault("video", {})[name] = value
+        elif name == "cover_style":
+            config.setdefault("cover", {})["style"] = value
+        elif name in ("news_limit", "news_days"):
+            config.setdefault("stock_data", {})[name] = value
+        elif name in ("short_form_enabled", "short_form_max_seconds"):
+            short = config.setdefault("publish", {}).setdefault("short_form", {})
+            short["enabled" if name == "short_form_enabled" else "max_seconds"] = value
 
 
 def reject_inline_credentials(value):
@@ -282,6 +395,12 @@ def create_app(config=None, *, root=Path(".platform"), origin="http://127.0.0.1:
         session.setdefault("csrf", secrets.token_urlsafe(32))
         return render_template("index.html", csrf=session["csrf"], desktop=request.path == "/desktop", platforms=PLATFORM_LABELS, demo=demo)
 
+    @app.get("/favicon.ico")
+    def favicon():
+        # Some browsers/WebKit still probe the root path even when the page
+        # declares /static icons; serve the same multi-size ICO instead of 404.
+        return app.send_static_file("favicon.ico")
+
     @app.get("/health")
     def health():
         return jsonify(status="recovery_required" if (Path(root) / "RECOVERY_REQUIRED").exists() else "ok", api_version=API_VERSION, version="0.1.0")
@@ -305,7 +424,12 @@ def create_app(config=None, *, root=Path(".platform"), origin="http://127.0.0.1:
             (t for t in catalog.types.values() if t.declaration.get("status") == "enabled"), None)
         if video_type is None:
             raise ValueError("没有可用的视频类型")
-        return jsonify(type_id=video_type.id, params=param_specs(video_type, config))
+        # groups/labels 一起下发：前端按组分区渲染，任务详情的参数摘要也用
+        # 同一份 label 映射，避免参数增删时两处硬编码各自漂移。
+        return jsonify(type_id=video_type.id, strategy=video_type.strategy,
+                       groups=[{"id": g, "label": label} for g, label in PARAM_GROUPS],
+                       labels={name: spec["label"] for name, spec in PARAM_SPECS.items()},
+                       params=param_specs(video_type, config))
 
     @app.route("/api/tasks", methods=["GET", "POST"])
     def tasks():

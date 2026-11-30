@@ -96,6 +96,51 @@ def test_workspace_uses_dialogs_instead_of_inline_detail(app):
     assert b'class="publish-form"' not in client.get('/desktop', base_url=ORIGIN).data
 
 
+def test_favicon_assets_are_declared_and_served(app):
+    """Web 与桌面共用一套标签页图标：页面声明 + 静态资源 + 根路径兜底。"""
+    client, _ = browser(app)
+    for path in ('/', '/desktop'):
+        page = client.get(path, base_url=ORIGIN)
+        assert page.status_code == 200
+        for marker in (b'rel="icon" type="image/svg+xml" href="/static/favicon.svg"',
+                       b'rel="icon" type="image/png" sizes="32x32" href="/static/favicon-32.png"',
+                       b'rel="alternate icon" href="/favicon.ico"',
+                       b'rel="apple-touch-icon" sizes="180x180" href="/static/apple-touch-icon.png"'):
+            assert marker in page.data, (path, marker)
+    expected = {'/static/favicon.svg': 'image/svg+xml',
+                '/static/favicon-16.png': 'image/png',
+                '/static/favicon-32.png': 'image/png',
+                '/static/favicon-192.png': 'image/png',
+                '/static/apple-touch-icon.png': 'image/png'}
+    for url, mimetype in expected.items():
+        resp = client.get(url, base_url=ORIGIN)
+        assert resp.status_code == 200, url
+        assert resp.mimetype == mimetype, (url, resp.mimetype)
+        assert len(resp.data) > 100, url
+    ico = client.get('/favicon.ico', base_url=ORIGIN)
+    assert ico.status_code == 200
+    assert ico.mimetype in ('image/x-icon', 'image/vnd.microsoft.icon')
+    assert ico.data.startswith(b'\x00\x00\x01\x00')
+
+
+def test_param_grid_uses_uniform_slots():
+    """参数网格必须每个字段都有标题/控件/脚注三槽位，别退回「范围提示只给数字字段」的错位版式。"""
+    root = Path(__file__).resolve().parents[1]
+    js = (root / 'stocktalk/platform/static/workbench.js').read_text(encoding='utf-8')
+    css = (root / 'stocktalk/platform/static/workbench.css').read_text(encoding='utf-8')
+    template = (root / 'stocktalk/platform/templates/index.html').read_text(encoding='utf-8')
+    for marker in ('param-head', 'param-control', 'param-note', 'param-switch',
+                   'field.append(wrap, textNode("small", note, "param-note"))',
+                   'param-group', 'param-advanced', 'currentParamValues',
+                   'paramLabels', 'paramKinds', 'dataset.default'):
+        assert marker in js, marker
+    assert 'id="param-fields" class="param-stack"' in template
+    assert '.param-note' in css and '.param-help' in css
+    assert '.param-head:hover .param-help' not in css, '帮助气泡不应由整行悬停触发'
+    assert '.param-advanced' in css and '.param-group-title' in css
+    assert 'paramNames' not in js, '参数摘要不该再硬编码一份 label 映射'
+
+
 @pytest.mark.parametrize('bad_origin',['http://evil.invalid','null'])
 def test_cross_origin_and_csrf_rejected(app,bad_origin):
     client,headers=browser(app)
@@ -138,13 +183,64 @@ def test_param_specs_follow_type_contract(app):
     assert result.status_code == 200
     data = result.json
     assert data['type_id'] == 'market-brief'
+    assert data['strategy'] == 'monologue'
+    assert [g['id'] for g in data['groups']] == ['script', 'visual', 'data', 'publish']
+    assert data['labels']['arc'] == '叙事骨架'
     specs = {item['name']: item for item in data['params']}
-    assert set(specs) == {'arc', 'duration_minutes', 'max_line_chars', 'message',
-                          'canvas', 'risk_exchange', 'news_limit'}
+    # 独白形态：没有第二个人可接话，片尾接力 / 短回应 / 抖音快评版都不该出现。
+    assert set(specs) == {'arc', 'duration_minutes', 'max_line_chars', 'message', 'canvas',
+                          'news_limit', 'temperature', 'max_tokens', 'opening_gate',
+                          'subtitles', 'cover_style', 'news_days'}
+    assert all('group' in s and 'advanced' in s and s.get('help') for s in specs.values())
     # 独白类型只给独白骨架，不给对辩骨架——选了不生效的参数等于没落地。
     assert [choice['value'] for choice in specs['arc']['choices']] == ['auto', 'deep_dive']
     assert (specs['duration_minutes']['min'], specs['duration_minutes']['max']) == (1, 1)
+    assert specs['duration_minutes']['value'] == 1
+    # 独白是连讲的长段落，默认值与范围都不能沿用对辩的短交锋。
+    assert specs['max_line_chars']['value'] == 220
+    assert (specs['max_line_chars']['min'], specs['max_line_chars']['max']) == (80, 300)
     assert client.get('/api/params?type_id=missing', base_url=ORIGIN).status_code == 400
+
+
+def test_params_change_with_video_type(app):
+    """切一次视频类型，参数集合、默认值、范围、骨架选项都要真的换一组。"""
+    client = app.test_client()
+    debate = {s['name']: s for s in client.get('/api/params?type_id=debate', base_url=ORIGIN).json['params']}
+    mono = {s['name']: s for s in client.get('/api/params?type_id=monologue', base_url=ORIGIN).json['params']}
+    debate_only = {'risk_exchange', 'short_line_chars', 'short_form_enabled', 'short_form_max_seconds'}
+    assert debate_only <= set(debate) and not (debate_only & set(mono))
+    assert debate['max_line_chars']['value'] == 80 and mono['max_line_chars']['value'] == 220
+    assert (debate['max_line_chars']['min'], debate['max_line_chars']['max']) == (30, 150)
+    assert (mono['max_line_chars']['min'], mono['max_line_chars']['max']) == (80, 300)
+    assert (debate['duration_minutes']['min'], debate['duration_minutes']['max']) == (2, 5)
+    assert (mono['duration_minutes']['min'], mono['duration_minutes']['max']) == (2, 4)
+    assert 'crack' in [c['value'] for c in debate['arc']['choices']]
+    assert [c['value'] for c in mono['arc']['choices']] == ['auto', 'deep_dive']
+    # 核心项常显、进阶项折叠，两组都要有分组与帮助文案。
+    assert any(s['advanced'] for s in debate.values()) and any(not s['advanced'] for s in debate.values())
+
+
+def test_param_defaults_match_generator_effective_values():
+    """页面默认值必须等于生成器真正吃到的值，别做「显示 80、实际 220」的假参数。"""
+    from copy import deepcopy
+    from stocktalk.pipeline import load_config
+    from stocktalk.video_types import TypeCatalog, bind_type
+    from stocktalk.modules.dialogue_generator import create_dialogue_generator
+    from stocktalk.platform.server import param_specs
+    config = load_config()
+    config['video_types_dir'] = str(Path(__file__).resolve().parents[1] / 'examples/video_types')
+    catalog = TypeCatalog(config['video_types_dir'])
+    for type_id in ('debate', 'monologue', 'market-brief'):
+        t = catalog.get(type_id)
+        specs = {s['name']: s for s in param_specs(t, config)}
+        effective = deepcopy(config)
+        effective.setdefault('dialogue', {})['type_id'] = type_id
+        bind_type(effective)
+        cfg = create_dialogue_generator(effective).config
+        assert specs['max_line_chars']['value'] == cfg.max_line_chars, type_id
+        assert specs['duration_minutes']['value'] == round(cfg.max_duration_seconds / 60), type_id
+        assert specs['arc']['value'] == cfg.arc, type_id
+        assert float(specs['temperature']['value']) == cfg.temperature, type_id
 
 
 def test_generation_params_are_validated_and_frozen_per_task(app):
@@ -159,9 +255,11 @@ def test_generation_params_are_validated_and_frozen_per_task(app):
     assert post('bad-arc', {'arc': 'mainline'}).status_code == 400
     assert post('bad-minutes', {'duration_minutes': 3}).status_code == 400
     assert post('bad-number', {'news_limit': '5'}).status_code == 400
+    # 对辩专属参数不能混进独白任务：白名单按形态收窄，不是一张全局表。
+    assert post('cross-strategy', {'risk_exchange': True}).status_code == 400
     chosen = {'arc': 'deep_dive', 'duration_minutes': 1, 'max_line_chars': 120,
               'message': '重点讲海外收入', 'canvas': 'vertical',
-              'risk_exchange': True, 'news_limit': 5}
+              'news_limit': 5, 'subtitles': 'full'}
     first = post('params-a', chosen)
     assert first.status_code == 202
     assert post('params-a', chosen).json['id'] == first.json['id']
@@ -172,8 +270,8 @@ def test_generation_params_are_validated_and_frozen_per_task(app):
     assert config['dialogue']['arc'] == 'deep_dive'
     assert config['dialogue']['message'] == '重点讲海外收入'
     assert config['dialogue']['max_line_chars'] == 120
-    assert config['dialogue']['risk_exchange'] is True
     assert config['video']['canvas'] == 'vertical'
+    assert config['video']['subtitles'] == 'full'
     assert config['stock_data']['news_limit'] == 5
     assert task['snapshot']['params'] == chosen
     public = client.get('/api/tasks/' + first.json['id'], base_url=ORIGIN).json
@@ -189,6 +287,31 @@ def test_duration_override_writes_both_dialogue_layers():
     assert config['dialogue']['monologue']['min_duration_seconds'] == 180
     assert config['dialogue']['monologue']['max_duration_seconds'] == 180
     assert config['dialogue']['arc'] == 'crack'
+
+
+def test_new_generation_params_land_in_real_config_paths(app):
+    """新暴露的变量必须写进流水线真正读取的路径，不能只进快照不生效。"""
+    client, headers = browser(app)
+    params = {'duration_minutes': 3, 'max_line_chars': 100, 'short_line_chars': 30,
+              'temperature': '1.2', 'max_tokens': 12000, 'opening_gate': False,
+              'subtitles': 'full', 'cover_style': 'monologue', 'news_days': 7,
+              'short_form_enabled': False, 'short_form_max_seconds': 75}
+    resp = client.post('/api/tasks', base_url=ORIGIN, headers=headers,
+                       json={'stock': '000001', 'type_id': 'debate', 'model': 'fixture-model',
+                             'params': params})
+    assert resp.status_code == 202, resp.json
+    snapshot = app.extensions['store'].get(resp.json['id'], private=True)['snapshot']
+    cfg = snapshot['config']
+    d, v, stock, cover = (cfg['dialogue'], cfg['video'], cfg['stock_data'], cfg['cover'])
+    short = cfg['publish']['short_form']
+    assert d['short_line_chars'] == 30 and d['temperature'] == 1.2 and d['max_tokens'] == 12000
+    assert d['opening_gate'] is False and d['max_line_chars'] == 100
+    assert d['min_duration_seconds'] == 180 and d['monologue']['min_duration_seconds'] == 180
+    assert d['monologue']['max_line_chars'] == 100  # 独白层同步，否则切形态时被默认值盖掉
+    assert v['subtitles'] == 'full' and stock['news_days'] == 7
+    assert cover['style'] == 'monologue'
+    assert short['enabled'] is False and short['max_seconds'] == 75
+    assert snapshot['params']['temperature'] == 1.2  # 下拉字符串在服务端转成真数值
 
 
 def test_publish_status_reports_one_shared_account_without_side_effects(app):
