@@ -76,6 +76,26 @@ def test_http_generation_review_preflight_publication_and_shared_view(app):
     assert client.get('/api/tasks?stock=000002',base_url=ORIGIN).json['tasks']==[]
 
 
+def test_workspace_uses_dialogs_instead_of_inline_detail(app):
+    """详情/筛选/须知都是弹窗，主视图不再有常驻右栏长卷。"""
+    client, headers = browser(app)
+    for path in ('/', '/desktop'):
+        page = client.get(path, base_url=ORIGIN)
+        assert page.status_code == 200
+        body = page.data
+        for marker in (b'id="task-dialog"', b'id="task-body"', b'id="filter-dialog"',
+                       b'id="guide-dialog"', b'id="create-dialog"', b'js-open-create',
+                       b'id="task-stats"', b'id="quick-search"',
+                       b'class="dialog-tab"', b'data-pane="overview"', b'data-pane="media"',
+                       b'data-pane="publish"'):
+            assert marker in body, (path, marker)
+        assert b'class="workspace"' not in body and b'id="detail"' not in body
+        assert b'data-view="create"' not in body
+    # 发布表单只在 Web 端，且位于详情弹窗的发布分区里。
+    assert b'class="publish-form"' in client.get('/', base_url=ORIGIN).data
+    assert b'class="publish-form"' not in client.get('/desktop', base_url=ORIGIN).data
+
+
 @pytest.mark.parametrize('bad_origin',['http://evil.invalid','null'])
 def test_cross_origin_and_csrf_rejected(app,bad_origin):
     client,headers=browser(app)
@@ -182,6 +202,50 @@ def test_publish_status_reports_accounts_without_side_effects(app):
         assert "default" in item["accounts"]
         assert item["state"] in {"ready", "action_required", "unknown", "unchecked", "unavailable"}
     assert data["checked_at"] is None
+
+
+def test_param_specs_include_help_text(app):
+    client = app.test_client()
+    specs = client.get("/api/params?type_id=market-brief", base_url=ORIGIN).json["params"]
+    assert specs and all(spec.get("help") for spec in specs)
+    message = next(spec for spec in specs if spec["name"] == "message")
+    assert "不会编造数字" in message["help"]
+
+
+def test_failure_diagnosis_and_explicit_retry(app):
+    client, headers = browser(app)
+    store = app.extensions["store"]
+    task_id = submit(client, headers, params={"message": "只看现金流"}).json["id"]
+    store.fail(task_id, {"code": "UPSTREAM_TIMEOUT", "message": "网关超时"})
+    diagnosis = client.get(f"/api/tasks/{task_id}/diagnosis", base_url=ORIGIN).json
+    assert diagnosis["title"] == "网关生成超时"
+    assert diagnosis["retryable"] is True and diagnosis["require_ack"] is True
+    assert any("确认" in action for action in diagnosis["actions"])
+    # 结果未知类必须先确认，防止重复生成造成损失。
+    unacknowledged = client.post(f"/api/tasks/{task_id}/retry", base_url=ORIGIN, headers=headers, json={})
+    assert unacknowledged.status_code == 409
+    retried = client.post(f"/api/tasks/{task_id}/retry", base_url=ORIGIN, headers=headers,
+                          json={"acknowledge_unknown": True})
+    assert retried.status_code == 202
+    assert retried.json["from_task"] == task_id and retried.json["id"] != task_id
+    new_task = store.get(retried.json["id"], private=True)
+    assert new_task["stock"] == "000001"
+    assert new_task["snapshot"]["params"]["message"] == "只看现金流"
+    assert store.get(task_id)["status"] == "failed"
+    # 成功任务不允许重试。
+    second_headers = {**headers, "Idempotency-Key": "retry-success-second"}
+    succeeded = submit(client, second_headers, stock="000002").json["id"]
+    app.extensions["worker"].once()
+    assert client.post(f"/api/tasks/{succeeded}/retry", base_url=ORIGIN, headers=headers,
+                       json={"acknowledge_unknown": True}).status_code == 409
+
+
+def test_publish_status_carries_login_guidance(app):
+    client = app.test_client()
+    data = client.get("/api/publish/status", base_url=ORIGIN).json
+    for item in data["platforms"]:
+        assert item["login_command"] == f"sau {item['id']} login"
+        assert item["next_action"]
 
 
 def test_publication_accepts_explicit_account(app):

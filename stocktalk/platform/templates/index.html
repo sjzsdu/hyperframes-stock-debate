@@ -1,12 +1,115 @@
 <!doctype html>
 <html lang="zh-CN"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><meta name="csrf-token" content="{{ csrf }}"><title>谈股论金 · 视频工作台</title><link rel="stylesheet" href="/static/workbench.css"><script src="/static/workbench.js" defer></script></head>
-<body data-desktop="{{ 'true' if desktop else 'false' }}"><header><a class="brand" href="{{ '/desktop' if desktop else '/' }}">谈股论金 <span>STUDIO</span></a><span class="connection" id="connection">本机共享工作台</span></header>
-<main><div class="intro"><div><p class="eyebrow">股票视频 / 生成 · 管理 · 发布</p><h1>{{ '桌面任务查看器' if desktop else '把研究，变成下一条视频。' }}</h1><p class="muted">{{ '与 Web 共享任务、成片与报告。可在这里调整生成参数；关闭窗口不会停止任务，发布仍请用 Web。' if desktop else '选择视频类型与模型，生成后审阅成片，再确认发布。' }}</p></div><span class="badge">{{ '桌面 · 可生成' if desktop else '本机执行' }}</span></div>
-{% if demo %}<p class="demo-banner">离线验收模式 · 固定示例音视频与沙箱发布，不代表真实生成或真实发布。</p>{% endif %}
-<div id="notice" class="notice" role="status" hidden></div>
-<section class="channels"><div class="section-title"><h2>发布渠道</h2><button id="check-channels" class="text-button">检查登录状态</button></div><div id="channel-list" aria-live="polite"><p class="placeholder">正在读取渠道状态…</p></div></section>
-<section class="create"><div class="section-title"><h2>新建视频</h2><span class="hint">参数随任务冻结，不影响其他视频</span></div><form id="create-form"><div class="create-basics"><label>股票代码<input name="stock" id="stock" inputmode="numeric" pattern="[0-9]{6}" maxlength="6" placeholder="例如 000001" required></label><label>视频类型<select name="type_id" id="type" required><option value="">正在加载类型…</option></select></label><label>对话模型<select name="model" id="model" required><option value="">正在获取 oneapi 清单…</option></select></label></div><details class="params-panel"><summary>生成参数<span class="hint">叙事骨架、时长、本期侧重等</span></summary><div id="param-fields" class="param-fields"><p class="placeholder">正在读取参数…</p></div></details><div class="create-actions"><button type="submit" id="generate">生成视频</button><button type="button" class="secondary" id="refresh-models">刷新模型</button></div></form><p class="hint">对话由 oneapi 提供。语音与封面沿用本机配置。任务执行期间可以离开页面。</p></section>
-<section class="workspace"><div class="tasks"><div class="section-title"><h2>任务库</h2><button id="refresh" class="text-button">刷新</button></div><form id="filter-form" class="filters"><input name="stock" placeholder="搜索股票代码" aria-label="按股票筛选"><select name="type_id" id="filter-type" aria-label="按类型筛选"><option value="">全部类型</option></select><select name="status" aria-label="按状态筛选"><option value="">全部状态</option><option value="queued">排队中</option><option value="running">生成中</option><option value="succeeded">待审阅</option><option value="failed">失败</option><option value="interrupted">已中断</option></select><label class="date-filter">开始日期<input type="date" name="since"></label><label class="date-filter">结束日期<input type="date" name="until"></label><button class="secondary">筛选</button></form><div id="task-list" aria-live="polite"><p class="placeholder">正在加载任务…</p></div><div class="pagination"><button class="text-button" id="previous">上一页</button><span id="page-number">1</span><button class="text-button" id="next">下一页</button></div></div>
-<aside id="detail" aria-live="polite"><div class="placeholder"><div class="empty-mark">↗</div><h2>选择一条任务</h2><p>这里会展示脚本、封面、成片和发布报告。</p></div></aside></section>
-<template id="detail-template"><div class="section-title"><h2 class="detail-title"></h2><span class="badge detail-status"></span></div><p class="detail-id hint"></p><p class="detail-error notice" hidden></p><video controls preload="metadata" hidden></video><img class="cover" alt="视频封面" hidden><dl class="metadata"></dl><details open><summary>审阅脚本</summary><div class="script"></div></details><div class="artifacts"></div><h3>发布报告</h3><div class="reports"></div>{% if not desktop %}<form class="publish-form"><label>目标平台<select name="platform">{% for id, name in platforms.items() %}<option value="{{ id }}">{{ name }}</option>{% endfor %}</select></label><label>发布账号<select name="account"><option value="">默认账号</option></select></label><label>定时发布（留空立即）<input name="schedule" type="datetime-local"></label><label class="checkbox"><input type="checkbox" name="ai" checked>声明 AI 生成内容</label><label class="checkbox"><input type="checkbox" name="reviewed" required>已审阅成片、脚本与封面</label><div class="actions"><button type="button" class="secondary preflight">发布预检</button><button class="publish">确认发布</button></div><p class="hint publish-hint">补发只针对明确失败的平台。结果未知时请先核对远端，禁止重复提交。</p></form>{% endif %}</template>
-</main><footer>谈股论金 · 本机共享服务 <span>股市有风险，投资需谨慎。</span></footer></body></html>
+<body data-desktop="{{ 'true' if desktop else 'false' }}">
+<header class="topbar">
+  <a class="brand" href="{{ '/desktop' if desktop else '/' }}">谈股论金 <span>STUDIO</span></a>
+  <nav class="view-tabs" role="tablist" aria-label="工作区">
+    <button type="button" class="view-tab active" data-view="tasks" role="tab" aria-selected="true">任务</button>
+    <button type="button" class="view-tab" data-view="channels" role="tab" aria-selected="false">发布渠道 <span class="tab-count" id="channel-count" hidden></span></button>
+  </nav>
+  <div class="topbar-actions"><button type="button" class="nav-create js-open-create" id="open-create">＋ 新建视频</button><span class="connection" id="connection">本机共享工作台</span></div>
+</header>
+<main>
+  <div class="intro"><div><p class="eyebrow" id="view-eyebrow">任务工作台</p><h1 id="view-title">先看结果，再决定下一步</h1><p class="muted" id="view-subtitle">{{ '桌面可生成与审阅，发布仍请用 Web。' if desktop else '失败的任务直接给出处置动作；成功任务在这里审阅与发布。' }}</p></div><span class="badge" id="view-badge">{{ '桌面 · 可生成' if desktop else '本机执行' }}</span></div>
+  {% if demo %}<p class="demo-banner">离线验收模式 · 固定示例音视频与沙箱发布，不代表真实生成或真实发布。</p>{% endif %}
+  <div id="notice" class="notice" role="status" hidden></div>
+
+  <section class="view" data-view="tasks" id="view-tasks">
+    <div class="stats" id="task-stats">
+      <div class="stat" data-kind="attention"><span class="stat-label">待处理</span><strong class="stat-value">—</strong><span class="stat-note">失败 · 中断 · 待核对</span></div>
+      <div class="stat" data-kind="review"><span class="stat-label">待审阅</span><strong class="stat-value">—</strong><span class="stat-note">成片已生成</span></div>
+      <div class="stat" data-kind="active"><span class="stat-label">进行中</span><strong class="stat-value">—</strong><span class="stat-note">生成 · 发布</span></div>
+      <div class="stat" data-kind="total"><span class="stat-label">全部任务</span><strong class="stat-value">—</strong><span class="stat-note">当前筛选范围</span></div>
+    </div>
+    <div class="board">
+      <div class="board-head"><div><h2>任务库</h2><p class="hint">点任意一行打开详情，审阅、重试与发布都在弹窗里完成。</p></div>
+        <div class="board-tools"><button type="button" class="js-open-create" id="open-create-board">＋ 新建视频</button><input id="quick-search" placeholder="搜索股票代码" aria-label="快速搜索股票代码"><button type="button" class="ghost" id="open-filters">筛选<span class="filter-dot" id="filter-dot" hidden></span></button><button type="button" class="ghost" id="refresh">刷新</button></div>
+      </div>
+      <div class="task-table" id="task-list" aria-live="polite"><p class="placeholder">正在加载任务…</p></div>
+      <div class="pagination"><button class="text-button" id="previous">上一页</button><span id="page-number">1</span><button class="text-button" id="next">下一页</button></div>
+    </div>
+  </section>
+
+  <section class="view" data-view="channels" id="view-channels" hidden>
+    <div class="channels"><div class="section-title"><div><h2>发布渠道</h2><p class="hint" id="channels-summary">正在读取渠道状态…</p></div><button id="check-channels" class="ghost">检查登录状态</button></div><div id="channel-list" aria-live="polite"><p class="placeholder">正在读取渠道状态…</p></div><p class="hint channel-footnote">登录必须在有浏览器与微信的发布主机完成；网页只负责查看状态与触发复核，无法代你扫码。</p></div>
+  </section>
+</main>
+<footer>谈股论金 · 本机共享服务 <span>股市有风险，投资需谨慎。</span></footer>
+
+<!-- 新建视频弹窗 -->
+<dialog id="create-dialog" class="create-dialog">
+  <div class="dialog-shell">
+    <div class="dialog-bar"><span class="dialog-caption">新建视频</span><span class="spacer"></span><button type="button" class="icon-close" id="close-create" aria-label="关闭">×</button></div>
+    <div id="create-notice" class="notice dialog-notice" role="status" hidden></div>
+    <div class="dialog-body create-body">
+      <div class="create-card">
+        <div class="section-title"><div><h2>从一条股票代码开始</h2><p class="hint">参数随任务冻结，不影响其他视频</p></div><button type="button" class="ghost" id="open-guide">生成前须知</button></div>
+        <form id="create-form">
+          <div class="create-basics"><label>股票代码<input name="stock" id="stock" inputmode="numeric" pattern="[0-9]{6}" maxlength="6" placeholder="例如 000001" required></label><label>视频类型<select name="type_id" id="type" required><option value="">正在加载类型…</option></select></label><label>对话模型<select name="model" id="model" required><option value="">正在获取 oneapi 清单…</option></select></label></div>
+          <details class="params-panel" open><summary>生成参数<span class="hint">悬停 ? 查看每项说明 · 留空用默认值</span></summary><div id="param-fields" class="param-fields"><p class="placeholder">正在读取参数…</p></div></details>
+          <div class="create-actions"><button type="submit" id="generate">生成视频</button><button type="button" class="secondary" id="refresh-models">刷新模型</button><span class="hint">任务执行期间可以离开页面。</span></div>
+        </form>
+      </div>
+    </div>
+  </div>
+</dialog>
+
+<!-- 筛选弹窗 -->
+<dialog id="filter-dialog" class="sheet">
+  <form id="filter-form" class="sheet-form">
+    <div class="sheet-head"><div><p class="eyebrow">任务筛选</p><h2>缩小任务范围</h2></div><button type="button" class="icon-close" id="close-filters" aria-label="关闭">×</button></div>
+    <div class="sheet-body">
+      <label>股票代码<input name="stock" placeholder="六位代码，如 000001"></label>
+      <label>视频类型<select name="type_id" id="filter-type" aria-label="按类型筛选"><option value="">全部类型</option></select></label>
+      <label>任务状态<select name="status" aria-label="按状态筛选"><option value="">全部状态</option><option value="failed">失败</option><option value="interrupted">已中断</option><option value="outcome_unknown">结果待核对</option><option value="action_required">需要本机操作</option><option value="succeeded">待审阅</option><option value="running">生成中</option><option value="queued">排队中</option><option value="pending">等待发布</option></select></label>
+      <div class="sheet-row"><label>开始日期<input type="date" name="since"></label><label>结束日期<input type="date" name="until"></label></div>
+    </div>
+    <div class="sheet-foot"><button type="button" class="ghost" id="clear-filters">清空条件</button><span class="spacer"></span><button type="button" class="secondary" id="cancel-filters">取消</button><button type="submit" id="apply-filters">应用筛选</button></div>
+  </form>
+</dialog>
+
+<!-- 生成前须知弹窗 -->
+<dialog id="guide-dialog" class="sheet">
+  <div class="sheet-form">
+    <div class="sheet-head"><div><p class="eyebrow">生成前须知</p><h2>这三条先记牢</h2></div><button type="button" class="icon-close" id="close-guide" aria-label="关闭">×</button></div>
+    <div class="sheet-body guide-list"><ol><li><b>数据是真源</b><p>公司数据缺失会直接中止，不会用推测补数。</p></li><li><b>参数只影响本条</b><p>每条任务冻结自己的配置，不会污染其他视频。</p></li><li><b>发布是独立步骤</b><p>成片生成并审阅后，才能选择平台与账号发布。</p></li></ol><p class="hint">对话由 oneapi 提供；语音与封面沿用服务主机配置。</p></div>
+    <div class="sheet-foot"><span class="spacer"></span><button type="button" id="guide-ok">知道了</button></div>
+  </div>
+</dialog>
+
+<!-- 渠道就绪向导 -->
+<dialog id="channel-wizard" class="wizard"><form method="dialog"><button class="wizard-close" aria-label="关闭">×</button></form><div class="wizard-body"><p class="eyebrow">渠道就绪向导</p><h2 id="wizard-title">平台</h2><p class="wizard-state" id="wizard-state"></p><p class="wizard-summary" id="wizard-summary"></p><div class="wizard-step"><span class="step-no">1</span><div><h3>在当前账户下登录</h3><p id="wizard-command" class="command"></p><button type="button" class="secondary" id="copy-command">复制命令</button></div></div><div class="wizard-step"><span class="step-no">2</span><div><h3>回到页面复核</h3><p>登录完成后点下面的按钮，页面会重新读取状态。超时不代表失效，复核即可。</p><button type="button" id="wizard-recheck">重新检查状态</button></div></div><p class="wizard-note" id="wizard-note">发布主机需要有浏览器与微信；视频号可用免扫码快捷登录（Mac 微信在线时）。</p></div></dialog>
+
+<!-- 任务详情弹窗 -->
+<dialog id="task-dialog" class="task-dialog">
+  <div class="dialog-shell">
+    <div class="dialog-bar"><span class="dialog-caption">任务详情</span><span class="dialog-bar-status badge" id="dialog-bar-status"></span><span class="spacer"></span><button type="button" class="icon-close" id="close-task" aria-label="关闭详情">×</button></div>
+    <nav class="dialog-tabs" role="tablist" aria-label="详情分区">
+      <button type="button" class="dialog-tab active" data-pane="overview" role="tab" aria-selected="true">概览</button>
+      <button type="button" class="dialog-tab" data-pane="media" role="tab" aria-selected="false">脚本与产物</button>
+      <button type="button" class="dialog-tab" data-pane="publish" role="tab" aria-selected="false">发布</button>
+    </nav>
+    <div id="dialog-notice" class="notice dialog-notice" role="status" hidden></div>
+    <div class="dialog-body" id="task-body" aria-live="polite"></div>
+  </div>
+</dialog>
+
+<template id="detail-template">
+  <div class="detail-hero"><div class="hero-line"><h2 class="detail-title"></h2><span class="badge detail-status"></span></div><p class="detail-id hint"></p><p class="detail-error notice" hidden></p></div>
+  <section class="detail-pane" data-pane="overview">
+    <section class="failure-card" hidden><div class="failure-head"><span class="failure-mark">!</span><div><h3 class="failure-title"></h3><p class="failure-summary"></p></div></div><ol class="failure-actions"></ol><div class="failure-buttons"><button type="button" class="retry-task">重试这条任务</button><button type="button" class="secondary acknowledge-retry" hidden>确认无重复产物后重试</button></div><p class="hint failure-note"></p></section>
+    <div class="media-grid"><video controls preload="metadata" hidden></video><img class="cover" alt="视频封面" hidden></div>
+    <dl class="metadata"></dl>
+  </section>
+  <section class="detail-pane" data-pane="media" hidden>
+    <details open><summary>审阅脚本</summary><div class="script"></div></details>
+    <h3>产物文件</h3><div class="artifacts"></div>
+  </section>
+  <section class="detail-pane" data-pane="publish" hidden>
+    <h3>发布报告</h3><div class="reports"></div>
+    {% if not desktop %}
+    <form class="publish-form"><label>目标平台<select name="platform">{% for id, name in platforms.items() %}<option value="{{ id }}">{{ name }}</option>{% endfor %}</select></label><label>发布账号<select name="account"><option value="">默认账号</option></select></label><label>定时发布（留空立即）<input name="schedule" type="datetime-local"></label><label class="checkbox"><input type="checkbox" name="ai" checked>声明 AI 生成内容</label><label class="checkbox"><input type="checkbox" name="reviewed" required>已审阅成片、脚本与封面</label><div class="actions"><button type="button" class="secondary preflight">发布预检</button><button class="publish">确认发布</button></div><p class="hint publish-hint">补发只针对明确失败的平台。结果未知时请先核对远端，禁止重复提交。</p></form>
+    {% endif %}
+  </section>
+</template>
+</body></html>

@@ -47,7 +47,9 @@ class TestProblems:
 class TestLedger:
     def test_remember_and_load_round_trip(self, tmp_path: pathlib.Path) -> None:
         ledger = tmp_path / ".opening_rotation.json"
-        opening_guard.remember(ledger, code="600519", opening=GOOD_OPENING, day="2026-11-15")
+        # 用运行当天写账本：固定日期会随 keep_days 过期，属于时间敏感的假失败。
+        today = __import__("datetime").date.today().isoformat()
+        opening_guard.remember(ledger, code="600519", opening=GOOD_OPENING, day=today)
         entries = opening_guard.load_ledger(ledger, keep_days=0)
         assert entries and entries[0]["code"] == "600519"
         assert opening_guard.recent_openings(ledger) == [GOOD_OPENING]

@@ -11,6 +11,7 @@ from pathlib import Path
 import re
 import secrets
 import sys
+from uuid import uuid4
 
 from flask import Flask, abort, jsonify, render_template, request, send_file, session
 from werkzeug.exceptions import HTTPException
@@ -50,15 +51,65 @@ ARC_LABELS = {"auto": "自动（按数据挑）", "mainline": "六层主线", "c
               "deep_dive": "深度拆解"}
 
 PARAM_SPECS = {
-    "arc": {"label": "叙事骨架", "kind": "select"},
-    "duration_minutes": {"label": "目标时长（分钟）", "kind": "number"},
-    "max_line_chars": {"label": "单轮字数上限", "kind": "number"},
-    "message": {"label": "本期侧重", "kind": "text", "max_length": 2000},
+    "arc": {"label": "叙事骨架", "kind": "select",
+            "help": "决定剧本的推进方式。自动会按本期数据挑最合适的骨架；手动选定后按固定结构写。选项随视频类型变化。"},
+    "duration_minutes": {"label": "目标时长（分钟）", "kind": "number",
+                         "help": "成片的目标长度，受视频类型契约限制。时长只影响剧本生成，最终成片可能有几十秒偏差。"},
+    "max_line_chars": {"label": "单轮字数上限", "kind": "number",
+                       "help": "每一轮对白的字数上限。数值越小交锋越快、字幕越短；独白类型建议调大。"},
+    "message": {"label": "本期侧重", "kind": "text", "max_length": 2000,
+                "help": "写给编剧的选材说明，例如「重点讲毛利率与现金流的背离」。只影响选题角度，不会编造数字。"},
     "canvas": {"label": "画幅", "kind": "select", "choices": [
-        ("horizontal", "横版 1920×1080"), ("vertical", "竖版 1080×1920")]},
-    "risk_exchange": {"label": "片尾风险提示口播", "kind": "checkbox"},
-    "news_limit": {"label": "资讯条数", "kind": "number"},
+        ("horizontal", "横版 1920×1080"), ("vertical", "竖版 1080×1920")],
+        "help": "横版适合桌面与 B 站，竖版适合抖音/视频号。发布时可再按平台单独覆盖。"},
+    "risk_exchange": {"label": "片尾风险提示口播", "kind": "checkbox",
+                      "help": "是否在口播里接力念风险提示。关闭只影响口播，画面的合规提示三处仍然保留。"},
+    "news_limit": {"label": "资讯条数", "kind": "number",
+                   "help": "剧本「资讯拍」引用的真实新闻条数。设为 0 则不插资讯拍，骨架会自动跳过。"},
 }
+
+# 失败任务不是一句错误码就完了：告诉用户发生了什么、能不能重试、下一步做什么。
+# 「结果未知」类必须显式确认，防止重复生成/重复发布造成损失。
+FAILURE_PLAYBOOK = {
+    "UPSTREAM_TIMEOUT": {
+        "category": "upstream", "title": "网关生成超时", "retryable": True, "require_ack": True,
+        "summary": "上游模型在生成过程中超时，可能已经产出但没来得及回传，结果未知。",
+        "actions": ["先到目标平台或产物区确认有没有已生成的成片", "确认没有重复产物后，再点「确认风险并重试」", "反复超时可换一个对话模型或缩短时长"]},
+    "GENERATION_FAILED": {
+        "category": "generation", "title": "生成执行失败", "retryable": True, "require_ack": False,
+        "summary": "数据、渲染或媒体工具在执行中出错，未产出成片。",
+        "actions": ["核对股票代码与视频类型是否匹配", "检查服务主机的 ffmpeg / oneapi 授权", "修正后直接重试，会生成一条新任务"]},
+    "MODEL_UNAVAILABLE": {
+        "category": "config", "title": "模型不可用", "retryable": True, "require_ack": False,
+        "summary": "任务创建时选择的对话模型当前在网关不可用。",
+        "actions": ["点「刷新模型」重新拉取 oneapi 清单", "改用清单里可用的对话模型后再重试"]},
+    "STOCK_DATA_INCOMPLETE": {
+        "category": "data", "title": "公司数据不完整", "retryable": False, "require_ack": False,
+        "summary": "缺少 F10、财务或管理层数据。项目红线是不许降级或脑补，因此直接中止。",
+        "actions": ["换一个数据完整的股票", "在服务主机补齐 tongstock 数据源后再生成"]},
+    "COMPLIANCE_BLOCKED": {
+        "category": "compliance", "title": "内容未通过合规审查", "retryable": False, "require_ack": False,
+        "summary": "脚本文案触发了合规拦截，成片不会产出。",
+        "actions": ["调整「本期侧重」文案，去掉荐股或收益承诺措辞", "审查通过后作为新任务重新生成"]},
+    "DEPENDENCY_MISSING": {
+        "category": "dependency", "title": "发布工具未就绪", "retryable": False, "require_ack": False,
+        "summary": "服务主机没有可用的外置 SAU，发布链路无法执行。",
+        "actions": ["到「发布渠道」页查看具体诊断", "在有浏览器与微信的主机安装并登录 SAU"]},
+    "LOCAL_ACTION_REQUIRED": {
+        "category": "auth", "title": "需要本机登录", "retryable": False, "require_ack": False,
+        "summary": "平台登录态失效或需要人工验证。",
+        "actions": ["到「发布渠道」页点开该平台，按就绪向导完成登录", "登录状态变绿后再补发"]},
+}
+DEFAULT_PLAYBOOK = {
+    "category": "other", "title": "任务未完成", "retryable": True, "require_ack": False,
+    "summary": "任务执行中断，尚未产出可用成片。",
+    "actions": ["查看下方错误详情", "确认没有重复产物后重试"]}
+
+
+def failure_diagnosis(task):
+    code = (task.get("error") or {}).get("code") or ""
+    playbook = FAILURE_PLAYBOOK.get(code, DEFAULT_PLAYBOOK)
+    return {"code": code, **playbook}
 
 
 def _param_choices(name, video_type):
@@ -95,7 +146,7 @@ def param_specs(video_type, config):
     }
     result = []
     for name, spec in PARAM_SPECS.items():
-        item = {"name": name, "label": spec["label"], "kind": spec["kind"]}
+        item = {"name": name, "label": spec["label"], "kind": spec["kind"], "help": spec["help"]}
         if spec["kind"] == "select":
             item["choices"] = [{"value": value, "label": label} for value, label in _param_choices(name, video_type)]
         bounds = _param_bounds(name, video_type)
@@ -282,8 +333,8 @@ def create_app(config=None, *, root=Path(".platform"), origin="http://127.0.0.1:
         task_id, created = store.create(key, data, snapshot)
         return jsonify(id=task_id, status="queued" if created else (store.get(task_id) or {})["status"]), 202 if created else 200
 
-    def require_task(task_id):
-        task = store.get(task_id)
+    def require_task(task_id, *, private=False):
+        task = store.get(task_id, private=private)
         if task is None:
             abort(404)
         return task
@@ -291,6 +342,38 @@ def create_app(config=None, *, root=Path(".platform"), origin="http://127.0.0.1:
     @app.get("/api/tasks/<task_id>")
     def detail(task_id):
         return jsonify(require_task(task_id))
+
+    @app.get("/api/tasks/<task_id>/diagnosis")
+    def diagnosis(task_id):
+        """失败任务的处置建议：发生了什么、能不能重试、下一步做什么。"""
+        task = require_task(task_id)
+        if task["status"] not in ("failed", "interrupted"):
+            return jsonify(task_id=task_id, status=task["status"], retryable=False,
+                           title="任务仍在进行", summary="这条任务还没有失败，暂时不需要处置。", actions=[])
+        return jsonify(task_id=task_id, status=task["status"], **failure_diagnosis(task))
+
+    @app.post("/api/tasks/<task_id>/retry")
+    def retry_task(task_id):
+        """显式重试：创建一条参数完全相同的新任务，不覆盖原任务，便于对比。"""
+        task = require_task(task_id, private=True)
+        if task["status"] not in ("failed", "interrupted"):
+            raise Conflict("只有失败或已中断的任务可以重试")
+        plan = failure_diagnosis(task)
+        if not plan["retryable"]:
+            raise Conflict(plan["summary"])
+        data = request.get_json(silent=True) or {}
+        if not isinstance(data, dict):
+            raise ValueError("请求体必须是对象")
+        if plan["require_ack"] and data.get("acknowledge_unknown") is not True:
+            raise Conflict("该失败的结果可能未知，必须显式确认没有重复产物后才能重试")
+        snapshot = task.get("snapshot") or {}
+        request_data = {"stock": task["stock"], "type_id": task["type_id"], "model": task["model"],
+                        "params": snapshot.get("params", {}) if isinstance(snapshot, dict) else {}}
+        if request_data["model"] not in get_models():
+            raise OneAPIRequestError("MODEL_UNAVAILABLE")
+        # 每次显式点击都产生新 key，避免被幂等去重成旧任务。
+        new_id, created = store.create("retry-" + uuid4().hex, request_data, snapshot)
+        return jsonify(id=new_id, from_task=task_id, status="queued", created=created), 202
 
     @app.get("/api/tasks/<task_id>/artifacts/<artifact_id>")
     def artifact(task_id, artifact_id):
@@ -341,6 +424,14 @@ def create_app(config=None, *, root=Path(".platform"), origin="http://127.0.0.1:
                 "account": config.get("publish", {}).get("accounts", {}).get(platform, "default"),
                 "accounts": account_options(platform),
                 "checked_at": result.get("checked_at"),
+                "login_command": f"sau {platform} login",
+                "next_action": {
+                    "unavailable": "在服务主机安装外置 SAU，并配置 publish.sau_dir / sau_executable",
+                    "action_required": f"在服务主机执行 sau {platform} login 完成登录",
+                    "unknown": "探活超时不等于登录失效，点「重新检查」复核",
+                    "unchecked": "点「检查登录状态」做一次探活",
+                    "ready": "无需操作，可以发布",
+                }[state],
             })
         return jsonify(platforms=platforms, tool_ready=tool_ready,
                        checked_at=app.extensions.get("probe_checked_at"))
