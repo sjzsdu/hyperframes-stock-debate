@@ -1,4 +1,4 @@
-# 由 docker/entrypoint.sh 用 envsubst 渲染：仅 ${PUBLIC_ORIGIN_RULE} 会被替换。
+# 由 docker/entrypoint.sh 用 envsubst 渲染：仅 PUBLIC_ORIGIN_RULE 变量会被替换。
 # 作用：把容器外 8765 的 Host/Origin 归一到应用期望的 127.0.0.1:8766。
 # 不关 CSRF：X-CSRF-Token、SameSite=Strict 会话 cookie 仍由应用逐请求校验。
 server {
