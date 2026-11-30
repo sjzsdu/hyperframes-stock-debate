@@ -1,6 +1,6 @@
 # 谈股论金
 
-当前分支新增本机 Web/桌面工作台，按 `ARCHITECTURE.md` 与 ADR 实现。首版对话统一经 oneapi，TTS 与封面仍沿用既有配置。
+当前分支新增本机 Web/桌面工作台，按 `ARCHITECTURE.md` 与 ADR 实现。对话、TTS 与封面底图统一经 oneapi，共用 `ONEAPI_API_KEY`。
 
 ```bash
 uv venv --python 3.12 .venv
@@ -13,6 +13,26 @@ uv pip install --python .venv/bin/python -e '.[web,dev]'
 选择 `行情速览`、`demo-fixture` 和六位股票代码，生成后审阅成片、脚本及封面，执行发布预检，确认后在报告中看到 `已发布`。界面始终标记离线验收模式；该路径不代表真实行情/对话/TTS/HyperFrames 或真实平台发布通过。无密钥端到端复跑：`.venv/bin/python scripts/verify_platform.py`。
 
 生产使用（仅本机单运营者）：通过进程环境注入 `ONEAPI_API_KEY`，不要写入配置文件或数据库，参见 `.env.example`（程序不会自动加载 `.env`）。运行 `.venv/bin/tangulunjin-web --config config.platform.yaml --data-dir .platform/live`，界面从网关实时读取模型目录。未配置令牌或目录不可用时禁止创建任务；不会切换供应商。CLI 的旧 provider 配置会明确提示迁移。语音、行情、渲染和封面工具仍需按下文准备。
+
+### 容器部署
+
+生产镜像 `sjzsdu/stock-video`（linux/amd64）由 GitHub Actions 在推送 `main` 或版本 tag 时构建推送；部署机无需 `docker login`，直接 `docker compose pull`。容器内 nginx 对外监听 8765，应用固定 `127.0.0.1:8766`——Host/Origin 归一与 CSRF 校验依赖这一层，不要改。
+
+| 配置项 | 要求 | 说明 |
+|---|---|---|
+| `ONEAPI_API_KEY` | 必填 | 对话 / TTS / 封面底图共用；缺失时容器仍 healthy，只有 `/api/models` 等接口报配置错误 |
+| `STOCKTALK_PUBLIC_ORIGIN` | 推荐 | 必须与浏览器地址栏**完全一致**的 https 源，例如 `https://stock-video.wnbgj.com`（不带尾斜杠、不带路径）；配错会让 POST 返回 403 |
+| `DASHSCOPE_API_KEY` | 可选 | 仅 `cover.ai.provider` 回滚到 `bailian-cli` 时需要；oneapi 封面不需要 |
+| 对外端口 | 8765 | 容器内 nginx → 应用固定 `127.0.0.1:8766`，不要改 |
+| 数据卷 | `/data` | 任务库、运行配置与视频产物；启动时只修正顶层目录属主 |
+| 健康检查 | `GET /health` | 返回 JSON `{"status":"ok"}` |
+
+```bash
+docker run -d --name stock-video -p 8765:8765 \
+  -e ONEAPI_API_KEY=... \
+  -e STOCKTALK_PUBLIC_ORIGIN=https://stock-video.wnbgj.com \
+  -v stock-video-data:/data sjzsdu/stock-video:latest
+```
 
 可选桌面查看器：`uv pip install --python .venv/bin/python -e '.[desktop]'`，然后 `.venv/bin/tangulunjin-desktop --url http://127.0.0.1:8765`。服务独立运行，关闭窗口不停止任务。首版桌面只查看同一任务、下载成片和读发布报告，生成/预检/发布从 Web 发起。已验证目标为 macOS；Windows/Linux 分发及签名未验证。
 
@@ -62,7 +82,7 @@ SAU 已从主仓移出。按 [外置发布工具说明](third_party/README.md) �
 |---|---|
 | `ffmpeg` / `ffprobe` | 不做句首句尾静音裁剪与淡入淡出，相邻台词衔接略生硬 |
 | Chrome | 不生成封面图，降级为「不带封面发布」 |
-| `DASHSCOPE_API_KEY`（或 `bl` 登录态） | 不生成 AI 封面底图，封面回落到纯模板渐变 |
+| `DASHSCOPE_API_KEY`（或 `bl` 登录态，仅 bailian-cli 回滚） | 不生成 AI 封面底图，封面回落到纯模板渐变 |
 | `sau`（可选外置运行时） | 不能发布，但出片不受影响 |
 
 一条命令全查：`tangulunjin --check`，输出里会分别标注必需项与降级项。
@@ -492,8 +512,8 @@ $HOME/.local/share/stocktalk/sau/verify_code.txt`；命令行可加 `--no-intera
 自己的氛围（`cover.ai.enabled: auto` 默认：有凭据就开）。
 
 ```bash
-export DASHSCOPE_API_KEY=sk-...   # 或者 bl auth login 一次
-tangulunjin 600519 --publish      # 自动带 AI 底图
+export ONEAPI_API_KEY=sk-...      # 默认 provider=oneapi，模型 wan2.7-image
+tangulunjin 600519 --publish      # 自动带 AI 底图（失败静默降级为纯模板）
 STOCKTALK_COVER_AI=0 tangulunjin 600519   # 临时关掉，不用改配置
 ```
 
@@ -872,29 +892,16 @@ stocktalk/modules/
               volcengine_tts.py / bailian_tts.py / dashscope_ws_tts.py        # 语音
 ```
 
-**AI 能力统一走 oneapi**：三种能力可以共用一把 `ONEAPI_API_KEY`，不必再配
-`VOLCENGINE_TTS_API_KEY` / `DASHSCOPE_API_KEY`。对话默认已是 `oneapi`；TTS 与封面
-底图的可切换实现已就绪，端点分别是 `/v1/audio/speech` 和 `/v1/images/generations`
-（标准 OpenAI 协议，网关已开放）。等网关把语音/文生图模型加进令牌授权范围后，
-按下面改配置即可，代码不用动：
+**AI 能力统一走 oneapi**：对话、TTS 与封面底图共用一把 `ONEAPI_API_KEY`，项目不绑定
+任何第三方供应商。默认配置已切好，不需要再配 `VOLCENGINE_TTS_API_KEY`；TTS 走
+`qwen-audio-3.1-tts-flash`（`/v1/audio/speech`，音色 `longanhuan_v3.1` /
+`longfei_v3.1`，情感标签直接写进文本），封面底图走 `wan2.7-image`
+（`/v1/images/generations`）。封面调用失败按既有契约**静默降级**成纯模板封面，
+TTS 失败则**硬失败 abort**（项目红线：绝不静音出片）。
 
-```yaml
-tts:
-  provider: oneapi
-  model: <网关语音模型 id>
-  output_format: wav                # 须与网关返回的容器一致
-  options:
-    voice: <默认音色>
-    voice_map: {bull: <音色>, bear: <音色>}
-cover:
-  ai:
-    provider: oneapi
-    model: <网关文生图模型 id>
-```
-
-当前令牌请求这两个端点会返回「该令牌无权使用模型」：封面会按既有契约**静默降级**
-成纯模板封面（不影响出片），TTS 则是**硬失败 abort**（项目红线：绝不静音出片），
-所以模型开通前不要把 `tts.provider` 切过去。
+`DASHSCOPE_API_KEY` 只在把 `cover.ai.provider` 回滚到 `bailian-cli` 时才需要；
+oneapi 封面与 TTS 都不读它。情感标签与音色映射的配置见
+`stocktalk/config/default.yaml` 的 `tts.options`，无需改代码。
 
 本地生成物不列在上图：`.venv/`（依赖环境）、`tangulunjin.egg-info/`（editable 安装元数据）、
 `.workbuddy/`（本机会话记忆）。改包结构时请同步这一节——它没有自动生成，靠人肉与代码对齐。

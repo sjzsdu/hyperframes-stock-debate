@@ -5,7 +5,7 @@
 # CI 构建：docker buildx build --platform linux/amd64 -t sjzsdu/stock-video:latest --push .
 # 本地运行示例（仅为说明，本任务不执行构建）：
 #   docker run -d --name stock-video -p 8765:8765 \
-#     -e ONEAPI_API_KEY=... -e VOLCENGINE_TTS_API_KEY=... \
+#     -e ONEAPI_API_KEY=... -e STOCKTALK_PUBLIC_ORIGIN=https://stock-video.wnbgj.com \
 #     -v stock-video-data:/data sjzsdu/stock-video:latest
 #
 # 设计要点：
@@ -44,10 +44,12 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
     && rm -rf /var/lib/apt/lists/*
 
 # 官方 Node 镜像的 Node/npm/npx 原样复用（HyperFrames 0.9.x 要求 Node >= 22）。
+# 不能直接 COPY /usr/local/bin/npm：软链会被解引用成 npm-cli.js，
+# 它在 /usr/local/bin 下找不到 ../lib/cli.js（CI 实锤）。复制 node_modules 后重建软链。
 COPY --from=node-runtime /usr/local/bin/node /usr/local/bin/node
-COPY --from=node-runtime /usr/local/bin/npm /usr/local/bin/npm
-COPY --from=node-runtime /usr/local/bin/npx /usr/local/bin/npx
 COPY --from=node-runtime /usr/local/lib/node_modules /usr/local/lib/node_modules
+RUN ln -sf ../lib/node_modules/npm/bin/npm-cli.js /usr/local/bin/npm \
+    && ln -sf ../lib/node_modules/npm/bin/npx-cli.js /usr/local/bin/npx
 
 # 固定版本 tongstock CLI（构建期落地，运行期零下载）。
 COPY --from=tongstock-runtime /usr/local/bin/tongstock /usr/local/bin/tongstock

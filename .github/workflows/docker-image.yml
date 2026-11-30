@@ -1,8 +1,11 @@
 name: Build stock-video image
 
-# 推送任意 tag 自动构建；也可在 Actions 页面手动触发（workflow_dispatch）。
+# 推送 main（更新 latest）或任意 tag（latest + 版本 tag）自动构建；
+# 也可在 Actions 页面手动触发（workflow_dispatch）。
 on:
   push:
+    branches:
+      - main
     tags:
       - '**'
   workflow_dispatch:

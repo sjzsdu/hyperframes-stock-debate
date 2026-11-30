@@ -19,10 +19,12 @@ if [[ -z "${ONEAPI_API_KEY:-}" ]]; then
     log "ONEAPI_API_KEY 未注入：模型列表等接口会返回配置错误。请用 -e ONEAPI_API_KEY=... 传入。"
 fi
 
-# 挂载卷常常是 root 属主：入口先修权限，再降权到应用用户。
+# 挂载卷常常是 root 属主：入口只修顶层目录，不递归遍历 /data（视频产物多了会把
+# 启动拖过健康检查等待窗口），再降权到应用用户。
 install -d -m 0750 "${DATA_DIR}" "${DATA_DIR}/platform" "${DATA_DIR}/output"
-chown -R "${APP_UID}:${APP_GID}" "${DATA_DIR}" 2>/dev/null || true
+chown "${APP_UID}:${APP_GID}" "${DATA_DIR}" "${DATA_DIR}/platform" "${DATA_DIR}/output" 2>/dev/null || true
 chmod 0750 "${DATA_DIR}" "${DATA_DIR}/platform" "${DATA_DIR}/output"
+log "已修正数据目录顶层属主（非递归）：${DATA_DIR} /platform /output"
 if ! gosu "${APP_UID}:${APP_GID}" test -w "${DATA_DIR}"; then
     log "数据目录不可写: ${DATA_DIR}（检查卷挂载权限）"
     exit 1
@@ -45,9 +47,21 @@ PY
 chown "${APP_UID}:${APP_GID}" "${RUNTIME_CONFIG}"
 chmod 0640 "${RUNTIME_CONFIG}"
 
-# 渲染代理配置：只替换 PUBLIC_ORIGIN，其余 nginx 变量保持原样。
-export PUBLIC_ORIGIN
-envsubst '${PUBLIC_ORIGIN}' \
+# 渲染代理配置：只替换 PUBLIC_ORIGIN_RULE，其余 nginx 变量保持原样。
+# STOCKTALK_PUBLIC_ORIGIN 可选：未设置（或格式非法）时不插入白名单行，
+# 避免空值被渲染成与「无 Origin」分支重复的 `if ($http_origin = "")`。
+PUBLIC_ORIGIN_RULE='        # STOCKTALK_PUBLIC_ORIGIN 未设置：仅接受同源请求'
+if [[ -n "${PUBLIC_ORIGIN}" ]]; then
+    if [[ "${PUBLIC_ORIGIN}" =~ ^https?://[A-Za-z0-9._-]+(:[0-9]+)?$ ]]; then
+        PUBLIC_ORIGIN_RULE="        if (\$http_origin = \"${PUBLIC_ORIGIN}\") { set \$stocktalk_origin_ok 1; }"
+    else
+        log "STOCKTALK_PUBLIC_ORIGIN 格式非法（${PUBLIC_ORIGIN}）：已忽略，仅接受同源请求；示例 https://stock-video.wnbgj.com"
+    fi
+else
+    log "STOCKTALK_PUBLIC_ORIGIN 未设置：仅接受同源请求（推荐设为与浏览器地址完全一致的 https 源）。"
+fi
+export PUBLIC_ORIGIN_RULE
+envsubst '${PUBLIC_ORIGIN_RULE}' \
     < /etc/nginx/stocktalk/nginx.conf.template \
     > /etc/nginx/conf.d/stocktalk.conf
 nginx -t
