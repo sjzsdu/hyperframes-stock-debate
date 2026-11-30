@@ -87,6 +87,7 @@
         for (const task of result.tasks) {
             const button = document.createElement("button");
             button.className = "task-row" + (selected === task.id ? " selected" : "");
+            button.dataset.status = task.status;
             const top = textNode("div", "", "row-top");
             top.append(textNode("strong", task.stock), textNode("span", statusNames[task.status] || task.status, "badge"));
             button.append(top, textNode("div", `${task.type_id} · ${task.model}`), textNode("small", `${task.created_at.replace("T", " ").slice(0, 19)} UTC · ${task.stage}`));

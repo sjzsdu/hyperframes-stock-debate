@@ -4,3 +4,155 @@
 
 .section-title{align-items:flex-start}.section-title h2{min-width:0;overflow-wrap:anywhere}
 @media(max-width:850px){.filters{display:grid;grid-template-columns:repeat(2,minmax(0,1fr))}.filters>input,.filters>button{grid-column:1/-1}.date-filter input{width:100%}}
+
+/* ── 桌面查看器专属（pywebview 窗口；Web 端不受影响）───────────────── */
+body[data-desktop="true"] {
+  --ink: #16262c; --muted: #6b7b82; --line: #dce5e1; --paper: #eef2ef;
+  --accent: #0f6b53; --error: #b2382a;
+  background:
+    radial-gradient(1100px 420px at 10% -10%, #e0ede4 0%, transparent 70%),
+    radial-gradient(900px 360px at 100% 0%, #e5f0ec 0%, transparent 70%),
+    var(--paper);
+  font-size: 16px;
+}
+body[data-desktop="true"] header {
+  height: 84px; padding: 0 34px; border-bottom: none;
+  background: linear-gradient(105deg, #102e2b 0%, #17423a 55%, #1b4a3f 100%);
+  box-shadow: 0 6px 24px rgba(11, 40, 32, .18);
+}
+body[data-desktop="true"] .brand { color: #fff; font-size: 24px; letter-spacing: 1px; }
+body[data-desktop="true"] .brand span { color: #9fc4b3; font-size: 11px; margin-left: 14px; }
+body[data-desktop="true"] .connection {
+  color: #d7ebe0; font-size: 12px; letter-spacing: .5px;
+  border: 1px solid rgba(255, 255, 255, .28); border-radius: 999px;
+  padding: 8px 16px; background: rgba(255, 255, 255, .08);
+}
+body[data-desktop="true"] .connection::before {
+  content: ""; display: inline-block; width: 7px; height: 7px; border-radius: 50%;
+  background: #71d6a4; margin-right: 9px; box-shadow: 0 0 0 4px rgba(113, 214, 164, .16);
+}
+body[data-desktop="true"] main { max-width: none; margin: 0; padding: 30px 34px 24px; }
+body[data-desktop="true"] .intro { margin-bottom: 26px; gap: 20px; }
+body[data-desktop="true"] .eyebrow {
+  display: inline-block; font-size: 11px; letter-spacing: 2.6px; color: var(--accent);
+  background: #dcece3; border-radius: 999px; padding: 5px 12px; margin-bottom: 14px;
+}
+body[data-desktop="true"] h1 { font-size: 32px; letter-spacing: -.6px; font-weight: 700; margin-bottom: 8px; }
+body[data-desktop="true"] .intro .muted { font-size: 14px; }
+body[data-desktop="true"] .intro > .badge {
+  border: none; background: #fff; color: var(--accent); font-weight: 600;
+  padding: 9px 16px; border-radius: 999px; box-shadow: 0 2px 10px rgba(16, 52, 42, .08);
+}
+body[data-desktop="true"] .demo-banner {
+  border: 1px solid #f0d9a8; background: #fff8e6; color: #8a6320;
+  border-radius: 10px; padding: 10px 16px; font-size: 12px; margin-bottom: 18px;
+}
+body[data-desktop="true"] .notice { border-radius: 10px; border-left-width: 4px; }
+
+/* 两栏：左侧任务库是独立面板，右侧详情让视频成为视觉中心 */
+body[data-desktop="true"] .workspace {
+  grid-template-columns: minmax(300px, 340px) minmax(0, 1fr);
+  gap: 24px; align-items: start;
+}
+body[data-desktop="true"] .tasks,
+body[data-desktop="true"] aside {
+  background: #fff; border: 1px solid var(--line); border-radius: 14px;
+  padding: 20px; box-shadow: 0 8px 26px rgba(24, 52, 43, .06); min-height: 520px;
+}
+body[data-desktop="true"] .tasks h2 { font-size: 15px; letter-spacing: .5px; }
+body[data-desktop="true"] .text-button {
+  font-size: 12px; font-weight: 600; color: var(--accent);
+  border: 1px solid #cfe0d7; border-radius: 8px; padding: 6px 12px; background: #f4faf6;
+}
+body[data-desktop="true"] .filters { display: grid; grid-template-columns: 1fr 1fr; gap: 9px; margin: 0 0 16px; }
+body[data-desktop="true"] .filters > input,
+body[data-desktop="true"] .filters > select { width: 100%; min-height: 38px; font-size: 13px; }
+body[data-desktop="true"] .filters > button { grid-column: 1 / -1; font-size: 12px; min-height: 36px; }
+body[data-desktop="true"] .date-filter { font-size: 10px; }
+body[data-desktop="true"] .date-filter input { font-size: 12px; }
+body[data-desktop="true"] .task-row {
+  border: 1px solid var(--line); border-radius: 10px; padding: 14px 15px; margin-bottom: 10px;
+  background: #fbfcfb; transition: border-color .15s, box-shadow .15s, transform .15s;
+}
+body[data-desktop="true"] .task-row:hover { border-color: #a9cbb9; box-shadow: 0 4px 14px rgba(16, 60, 44, .08); }
+body[data-desktop="true"] .task-row.selected {
+  border-color: var(--accent); border-left: 4px solid var(--accent);
+  background: #f0f8f3; box-shadow: 0 4px 18px rgba(16, 107, 83, .12);
+}
+body[data-desktop="true"] .task-row .row-top { margin-bottom: 10px; }
+body[data-desktop="true"] .task-row strong { font-size: 19px; letter-spacing: .5px; }
+body[data-desktop="true"] .task-row .badge {
+  background: #e6f4ec; color: #126546; border-color: transparent; border-radius: 999px;
+  font-weight: 600; font-size: 11px; padding: 3px 9px;
+}
+body[data-desktop="true"] .task-row > div:nth-child(2) { font-size: 12px; color: #3c5550; font-weight: 600; }
+body[data-desktop="true"] .task-row small { display: block; margin-top: 6px; font-size: 11px; }
+body[data-desktop="true"] .pagination { padding-top: 8px; font-size: 11px; }
+
+body[data-desktop="true"] .detail-title { font-size: 24px; letter-spacing: -.3px; }
+body[data-desktop="true"] .detail-id { font-size: 11px; margin: 2px 0 16px; }
+body[data-desktop="true"] .detail-status {
+  border: none; border-radius: 999px; background: #e6f4ec; color: #126546;
+  font-weight: 600; font-size: 12px; padding: 6px 14px;
+}
+body[data-desktop="true"] .detail-error { margin-bottom: 14px; }
+body[data-desktop="true"] video {
+  max-height: 460px; border-radius: 10px; background: #0d1a20;
+  box-shadow: 0 10px 30px rgba(10, 26, 32, .22); margin: 0 0 18px;
+}
+body[data-desktop="true"] .cover {
+  max-width: 240px; border-radius: 8px; border: 1px solid var(--line);
+  box-shadow: 0 6px 18px rgba(10, 26, 32, .12); margin: 0 0 18px;
+}
+body[data-desktop="true"] .metadata {
+  grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 0 18px;
+  background: #f6f9f7; border-radius: 10px; padding: 14px 16px; margin: 0 0 18px;
+}
+body[data-desktop="true"] .metadata dt { font-size: 11px; }
+body[data-desktop="true"] .metadata dd { font-size: 13px; font-weight: 600; }
+body[data-desktop="true"] details {
+  border: 1px solid var(--line); border-radius: 10px; padding: 12px 16px; margin-bottom: 16px;
+}
+body[data-desktop="true"] summary { font-weight: 600; font-size: 13px; color: var(--accent); }
+body[data-desktop="true"] .script { font-size: 13px; line-height: 1.9; max-height: 260px; margin-top: 8px; }
+body[data-desktop="true"] .artifacts { margin-top: 14px; }
+body[data-desktop="true"] .artifacts a {
+  background: #f2f7f3; border: 1px solid #dce8e0; border-radius: 6px; padding: 6px 10px;
+}
+body[data-desktop="true"] h3 { font-size: 14px; margin: 18px 0 10px; }
+body[data-desktop="true"] .report {
+  background: #f6f9f7; border-radius: 8px; padding: 10px 12px; margin-bottom: 8px;
+  border-bottom: none; font-size: 12px;
+}
+body[data-desktop="true"] .placeholder { padding: 80px 20px; }
+body[data-desktop="true"] .empty-mark {
+  width: 56px; height: 56px; line-height: 56px; border-radius: 50%;
+  background: #e8f3ec; margin: 0 auto 16px; font-size: 26px;
+}
+body[data-desktop="true"] .placeholder p { font-size: 13px; }
+body[data-desktop="true"] footer {
+  border-top: 1px solid var(--line); padding: 16px 34px 0; margin-top: 22px;
+  font-size: 11px; background: transparent;
+}
+@media(max-width:900px){
+  body[data-desktop="true"] .workspace { grid-template-columns: 1fr; }
+  body[data-desktop="true"] main { padding: 22px; }
+  body[data-desktop="true"] header { padding: 0 22px; }
+}
+
+/* 状态徽章按任务状态着色：失败/中断为红，生成中为蓝，待核对为橙 */
+body[data-desktop="true"] .task-row .badge,
+body[data-desktop="true"] .detail-status { border-color: transparent; }
+body[data-desktop="true"] .task-row[data-status="running"] .badge,
+body[data-desktop="true"] #detail[data-status="running"] .detail-status { background: #e4effb; color: #1b5a9c; }
+body[data-desktop="true"] .task-row[data-status="queued"] .badge,
+body[data-desktop="true"] #detail[data-status="queued"] .detail-status,
+body[data-desktop="true"] .task-row[data-status="pending"] .badge { background: #eceff1; color: #52636c; }
+body[data-desktop="true"] .task-row[data-status="failed"] .badge,
+body[data-desktop="true"] #detail[data-status="failed"] .detail-status,
+body[data-desktop="true"] .task-row[data-status="interrupted"] .badge,
+body[data-desktop="true"] #detail[data-status="interrupted"] .detail-status { background: #fde9e4; color: #a13827; }
+body[data-desktop="true"] .task-row[data-status="action_required"] .badge,
+body[data-desktop="true"] #detail[data-status="action_required"] .detail-status,
+body[data-desktop="true"] .task-row[data-status="outcome_unknown"] .badge,
+body[data-desktop="true"] #detail[data-status="outcome_unknown"] .detail-status { background: #fff1d6; color: #8a6320; }

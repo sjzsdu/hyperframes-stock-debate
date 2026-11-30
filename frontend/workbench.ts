@@ -71,7 +71,7 @@
     const area = $("#task-list"); area.replaceChildren();
     if (!result.tasks.length) area.append(textNode("p", "还没有任务。选择类型与模型，生成第一条视频。", "placeholder"));
     for (const task of result.tasks) {
-      const button = document.createElement("button"); button.className="task-row"+(selected===task.id ? " selected" : "");
+      const button = document.createElement("button"); button.className="task-row"+(selected===task.id ? " selected" : "");button.dataset.status=task.status;
       const top = textNode("div", "", "row-top"); top.append(textNode("strong",task.stock),textNode("span",statusNames[task.status] || task.status,"badge"));
       button.append(top,textNode("div",`${task.type_id} · ${task.model}`),textNode("small",`${task.created_at.replace("T"," ").slice(0,19)} UTC · ${task.stage}`));
       button.addEventListener("click",()=>open(task.id)); area.append(button);
