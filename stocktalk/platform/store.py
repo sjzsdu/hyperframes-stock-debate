@@ -90,6 +90,9 @@ class Store:
                 data[k] = json.loads(data[k]) if data[k] else None
             data["artifacts"] = [dict(r) for r in db.execute("SELECT * FROM artifact WHERE task_id=? ORDER BY path", (task_id,))]
             if not private:
+                snapshot = data.get("snapshot") or {}
+                # 只回传创建时显式选择的参数；config 快照含私密配置，绝不外泄。
+                data["params"] = snapshot.get("params", {}) if isinstance(snapshot, dict) else {}
                 data.pop("snapshot")
                 data.pop("fingerprint")
                 data.pop("idem")

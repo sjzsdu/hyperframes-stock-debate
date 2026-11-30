@@ -9,9 +9,10 @@ import pytest
 
 from stocktalk.platform.demo import DemoPipeline, DemoPublisher
 from stocktalk.platform.desktop import viewer_url
-from stocktalk.platform.server import create_app
+from stocktalk.platform.server import create_app, dialogue_models
 from stocktalk.platform.store import Conflict, Store
 from stocktalk.pipeline import load_config
+from stocktalk.modules.publisher import PLATFORM_LABELS
 
 ORIGIN='http://127.0.0.1:8765'
 
@@ -67,8 +68,9 @@ def test_http_generation_review_preflight_publication_and_shared_view(app):
     duplicate=client.post(f'/api/tasks/{task_id}/publications',base_url=ORIGIN,headers=headers,json={'platform':'bilibili','reviewed':True,'ai_declaration':True})
     assert duplicate.status_code==409
     desktop=client.get('/desktop',base_url=ORIGIN)
-    assert desktop.status_code==200 and '生成与发布请使用 Web'.encode() in desktop.data
-    assert b'id="create-form"' not in desktop.data and b'class="publish-form"' not in desktop.data
+    assert desktop.status_code==200 and '发布仍请用 Web'.encode() in desktop.data
+    assert b'id="create-form"' in desktop.data and b'id="param-fields"' in desktop.data
+    assert b'class="publish-form"' not in desktop.data
     assert viewer_url(ORIGIN)==ORIGIN+'/desktop'
     assert client.get('/api/tasks?type_id=market-brief&stock=000001&status=succeeded&since=2000-01-01&until=2100-01-01',base_url=ORIGIN).json['tasks'][0]['id']==task_id
     assert client.get('/api/tasks?stock=000002',base_url=ORIGIN).json['tasks']==[]
@@ -96,6 +98,102 @@ def test_validation_artifact_escape_and_missing_dependency(app,tmp_path):
     video=next(a for a in task['artifacts'] if a['kind']=='mp4')
     path=store.root/video['path'];path.unlink(); path.symlink_to(Path('/etc/hosts'))
     assert client.get(f'/api/tasks/{task_id}/artifacts/{video["id"]}',base_url=ORIGIN).status_code==404
+
+
+def test_model_list_excludes_non_dialogue_models_and_uses_config_default(app):
+    """网关清单混着 TTS/embedding/生图：默认选中 chat 会让每次生成超时。"""
+    assert "chat" not in dialogue_models(["chat", "qwen-plus", "text-embedding-v3",
+                                          "qwen-audio-3.1-tts-flash", "wan2.7-image"])
+    assert dialogue_models(["chat", "qwen-plus", "qwen3-vl-embedding"]) == ["qwen-plus"]
+    client = app.test_client()
+    result = client.get("/api/models", base_url=ORIGIN).json
+    assert result["source"] == "oneapi"
+    assert {m["id"] for m in result["models"]} == {"fixture-model"}
+    assert result["default"] == "fixture-model"
+
+
+def test_param_specs_follow_type_contract(app):
+    client = app.test_client()
+    result = client.get('/api/params?type_id=market-brief', base_url=ORIGIN)
+    assert result.status_code == 200
+    data = result.json
+    assert data['type_id'] == 'market-brief'
+    specs = {item['name']: item for item in data['params']}
+    assert set(specs) == {'arc', 'duration_minutes', 'max_line_chars', 'message',
+                          'canvas', 'risk_exchange', 'news_limit'}
+    # 独白类型只给独白骨架，不给对辩骨架——选了不生效的参数等于没落地。
+    assert [choice['value'] for choice in specs['arc']['choices']] == ['auto', 'deep_dive']
+    assert (specs['duration_minutes']['min'], specs['duration_minutes']['max']) == (1, 1)
+    assert client.get('/api/params?type_id=missing', base_url=ORIGIN).status_code == 400
+
+
+def test_generation_params_are_validated_and_frozen_per_task(app):
+    client, headers = browser(app)
+    base = {'stock': '000001', 'type_id': 'market-brief', 'model': 'fixture-model'}
+
+    def post(key, params):
+        return client.post('/api/tasks', base_url=ORIGIN, headers={**headers, 'Idempotency-Key': key},
+                           json={**base, 'params': params})
+
+    assert post('bad-field', {'api_key': 'x'}).status_code == 400
+    assert post('bad-arc', {'arc': 'mainline'}).status_code == 400
+    assert post('bad-minutes', {'duration_minutes': 3}).status_code == 400
+    assert post('bad-number', {'news_limit': '5'}).status_code == 400
+    chosen = {'arc': 'deep_dive', 'duration_minutes': 1, 'max_line_chars': 120,
+              'message': '重点讲海外收入', 'canvas': 'vertical',
+              'risk_exchange': True, 'news_limit': 5}
+    first = post('params-a', chosen)
+    assert first.status_code == 202
+    assert post('params-a', chosen).json['id'] == first.json['id']
+    assert post('params-b', {**chosen, 'message': '另一版'}).json['id'] != first.json['id']
+    assert post('params-a', {**chosen, 'message': '不同'}).status_code == 409
+    task = app.extensions['store'].get(first.json['id'], private=True)
+    config = task['snapshot']['config']
+    assert config['dialogue']['arc'] == 'deep_dive'
+    assert config['dialogue']['message'] == '重点讲海外收入'
+    assert config['dialogue']['max_line_chars'] == 120
+    assert config['dialogue']['risk_exchange'] is True
+    assert config['video']['canvas'] == 'vertical'
+    assert config['stock_data']['news_limit'] == 5
+    assert task['snapshot']['params'] == chosen
+    public = client.get('/api/tasks/' + first.json['id'], base_url=ORIGIN).json
+    assert public['params'] == chosen and 'snapshot' not in public
+
+
+def test_duration_override_writes_both_dialogue_layers():
+    from stocktalk.platform.server import apply_params
+    config = {'dialogue': {}, 'video': {}, 'stock_data': {}}
+    apply_params(config, {'duration_minutes': 3, 'arc': 'crack', 'message': '看现金流'})
+    assert config['dialogue']['min_duration_seconds'] == 180
+    assert config['dialogue']['max_duration_seconds'] == 180
+    assert config['dialogue']['monologue']['min_duration_seconds'] == 180
+    assert config['dialogue']['monologue']['max_duration_seconds'] == 180
+    assert config['dialogue']['arc'] == 'crack'
+
+
+def test_publish_status_reports_accounts_without_side_effects(app):
+    client = app.test_client()
+    result = client.get("/api/publish/status", base_url=ORIGIN)
+    assert result.status_code == 200
+    data = result.json
+    assert {p["id"] for p in data["platforms"]} == set(PLATFORM_LABELS)
+    for item in data["platforms"]:
+        assert item["account"] == "default"
+        assert "default" in item["accounts"]
+        assert item["state"] in {"ready", "action_required", "unknown", "unchecked", "unavailable"}
+    assert data["checked_at"] is None
+
+
+def test_publication_accepts_explicit_account(app):
+    client, headers = browser(app)
+    task_id = submit(client, headers).json["id"]
+    assert app.extensions["worker"].once()
+    headers["Idempotency-Key"] = "account-choice"
+    created = client.post(f"/api/tasks/{task_id}/publications", base_url=ORIGIN, headers=headers,
+                          json={"platform": "bilibili", "account": "main", "reviewed": True, "ai_declaration": True})
+    # 未登录过 main 账户时必须拒绝，不能悄悄回落到 default。
+    assert created.status_code == 400
+    assert "cookie" in created.json["error"]["message"]
 
 
 def test_snapshot_survives_type_removal_and_config_changes(app):

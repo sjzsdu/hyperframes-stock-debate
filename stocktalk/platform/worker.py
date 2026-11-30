@@ -77,6 +77,8 @@ class Worker:
         options = publication["options"]
         platform = publication["platform"]
         publish_config = config.setdefault("publish", {})
+        # 账户随发布记录走，不能回落到任务快照里的旧默认值（多账户必须精确）。
+        publish_config.setdefault("accounts", {})[platform] = publication["account"]
         labels = publish_config.get("ai_content_label", {})
         configured_label = labels.get(platform, "AI生成") if isinstance(labels, dict) else labels
         publish_config["ai_content_label"] = {platform: configured_label if options["ai_declaration"] else ""}
