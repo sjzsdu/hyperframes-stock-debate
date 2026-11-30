@@ -45,6 +45,11 @@ jobs:
           # 校验用 tar 不必进镜像；STOCKTALK_SOURCE.json 保留 sha 证据。
           rm -f "$SAU_SRC/sau-source.tar"
           cp runtime/sau-requirements.txt runtime/BROWSER_LIBS.md "$SAU_SRC/"
+          # SAU 自带 .dockerignore 把 conf.py 排除了，COPY 后镜像里 sau_cli 顶层
+          # `from conf import BASE_DIR` 必挂。其余排除项（cookies/.venv 等）保留。
+          sed -i '/^conf\.py$/d' "$SAU_SRC/.dockerignore"
+          ! grep -qx 'conf.py' "$SAU_SRC/.dockerignore"
+          test -f "$SAU_SRC/conf.py"
           test -f "$SAU_SRC/sau_cli.py"
           grep -q 'playwright==1.58.0' "$SAU_SRC/sau-requirements.txt"
 

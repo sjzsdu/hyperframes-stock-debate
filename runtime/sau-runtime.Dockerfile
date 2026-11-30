@@ -62,7 +62,9 @@ RUN set -eux; \
 COPY BROWSER_LIBS.md /opt/sau/BROWSER_LIBS.md
 
 # 构建期自检：缺一即失败，别把坏镜像推到 Docker Hub。
+# conf.py 是 sau_cli 顶层依赖；SAU 自带 .dockerignore 默认排除它，CI 导出步骤已放行。
 RUN set -eux; \
+    test -f /opt/sau/conf.py; \
     /opt/sau/.venv/bin/sau --help > /dev/null; \
     test -d /opt/sau/.browsers; \
     /opt/sau/.venv/bin/python -c 'import cv2, segno, qrcode, playwright, patchright'; \
