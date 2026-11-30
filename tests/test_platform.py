@@ -39,6 +39,42 @@ def submit(client,headers,**overrides):
     return client.post('/api/tasks',base_url=ORIGIN,headers=headers,json=data)
 
 
+PNG_BYTES = b'\x89PNG\r\n\x1a\n' + b'\x00' * 96
+
+
+def login_app(tmp_path, script, *, publish_options=None):
+    """假 SAU 运行时：venv python 就是假桥脚本，逐行吐 JSON 事件。"""
+    sau = tmp_path / 'sau'
+    (sau / 'cookies').mkdir(parents=True)
+    bin_dir = sau / '.venv' / 'bin'
+    bin_dir.mkdir(parents=True)
+    cli = bin_dir / 'sau'
+    cli.write_text('#!/bin/sh\nexit 0\n')
+    cli.chmod(0o755)
+    bridge_python = bin_dir / 'python'
+    bridge_python.write_text(script if script.startswith('#!') else '#!/bin/sh\n' + script)
+    bridge_python.chmod(0o755)
+    qr = tmp_path / 'qr.png'
+    qr.write_bytes(PNG_BYTES)
+    config = load_config()
+    config['video_types_dir'] = str(Path(__file__).resolve().parents[1] / 'examples/video_types')
+    config['publish']['sau_dir'] = str(sau)
+    config['publish'].update(publish_options or {})
+    local = create_app(config, root=tmp_path / 'platform', models=lambda: ['fixture-model'])
+    local.config['TESTING'] = True
+    return local, sau, qr
+
+
+def wait_state(client, session_id, expected, *, attempts=40, interval=0.05):
+    import time
+    for _ in range(attempts):
+        state = client.get(f'/api/publish/login/status?session={session_id}', base_url=ORIGIN).json
+        if state['state'] == expected:
+            return state
+        time.sleep(interval)
+    raise AssertionError(f'login session never reached {expected}: {state}')
+
+
 def test_http_generation_review_preflight_publication_and_shared_view(app):
     client,headers=browser(app)
     created=submit(client,headers)
@@ -94,6 +130,21 @@ def test_workspace_uses_dialogs_instead_of_inline_detail(app):
     # 发布表单只在 Web 端，且位于详情弹窗的发布分区里。
     assert b'class="publish-form"' in client.get('/', base_url=ORIGIN).data
     assert b'class="publish-form"' not in client.get('/desktop', base_url=ORIGIN).data
+
+
+def test_login_modal_wires_async_qrcode_and_code_endpoints(app):
+    """登录从同步阻塞改成弹窗 + 轮询；页面文案不能再许诺服务端浏览器窗口。"""
+    client, _ = browser(app)
+    page = client.get('/', base_url=ORIGIN).data
+    for marker in (b'id="login-dialog"', b'id="login-qrcode"', b'id="login-code-box"',
+                   b'id="login-code"', b'id="login-retry"'):
+        assert marker in page, marker
+    assert '在弹出的浏览器窗口'.encode() not in page
+    root = Path(__file__).resolve().parents[1]
+    js = (root / 'stocktalk/platform/static/workbench.js').read_text(encoding='utf-8')
+    source = (root / 'frontend/workbench.ts').read_text(encoding='utf-8')
+    for text in ('/api/publish/login/status', '/api/publish/login/code', 'setInterval', '2000'):
+        assert text in js and text in source, text
 
 
 def test_favicon_assets_are_declared_and_served(app):
@@ -355,28 +406,25 @@ def test_preflight_without_sau_returns_status_instead_of_error(app):
     assert all(p["state"] == "unavailable" for p in status["platforms"])
 
 
-def test_web_login_runs_sau_and_invalidates_probe(tmp_path):
-    """网页一键登录：服务端代执行 sau login，成功后旧探活结论作废。"""
-    config = load_config()
-    config["video_types_dir"] = str(Path(__file__).resolve().parents[1] / "examples/video_types")
-    config["publish"]["sau_dir"] = str(tmp_path)
-    bin_dir = tmp_path / ".venv" / "bin"
-    bin_dir.mkdir(parents=True)
-    fake = bin_dir / "sau"
-    fake.write_text("#!/bin/sh\necho args:$*\nexit 0\n")
-    fake.chmod(0o755)
-    local = create_app(config, root=tmp_path / "platform", models=lambda: ["fixture-model"])
-    local.config["TESTING"] = True
+def test_web_login_streams_qrcode_and_success(tmp_path):
+    """pending→qrcode→success：POST 立即返回会话，二维码/data URL 由轮询取回。"""
+    script = (f'echo \'{{"event":"qrcode","path":"{tmp_path}/qr.png"}}\'\n'
+              'sleep 0.1\n'
+              'echo \'{"event":"success","detail":"扫码成功"}\'\n')
+    local, sau, qr = login_app(tmp_path, script)
     client, headers = browser(local)
     local.extensions["probe"] = {"douyin": {"ok": False, "checked_at": "stale"}}
-    local.extensions["probe_account"] = "default"
+    local.extensions["probe_account"] = "main"
     response = client.post("/api/publish/login", base_url=ORIGIN, headers=headers,
                            json={"platform": "douyin", "account": "main"})
-    assert response.status_code == 200
-    assert response.json["ok"] is True and response.json["tool_ready"] is True
-    assert response.json["account"] == "main"
-    # 非 default 账号必须显式带 --account，否则登录写进 default，切换了也白切。
-    assert response.json["detail"] == "args:douyin login --account main"
+    assert response.status_code == 202
+    assert response.json["tool_ready"] is True and response.json["account"] == "main"
+    session_id = response.json["session_id"]
+    assert wait_state(client, session_id, "qrcode")["qrcode"].startswith("data:image/png;base64,")
+    success = wait_state(client, session_id, "success")
+    assert success["detail"] == "扫码成功"
+    assert success["platform"] == "douyin" and success["account"] == "main"
+    # 登录态变了，该账号旧探活结论作废。
     assert "douyin" not in local.extensions["probe"]
 
 
@@ -401,18 +449,85 @@ def test_web_login_without_sau_returns_structured_result(app):
     assert response.json["code"] == "DEPENDENCY_MISSING"
 
 
-def test_web_login_rejects_unknown_platform_and_concurrent_runs(app):
+def test_web_login_rejects_unknown_platform_and_concurrent_runs(tmp_path):
     import threading
-    client, headers = browser(app)
+    local, _, _ = login_app(tmp_path, 'echo \'{"event":"qrcode"}\'\n')
+    client, headers = browser(local)
     assert client.post("/api/publish/login", base_url=ORIGIN, headers=headers,
                        json={"platform": "wechat"}).status_code == 400
     lock = threading.Lock()
     lock.acquire()
-    app.extensions["login_lock"] = lock
+    local.extensions["login_lock"] = lock
     busy = client.post("/api/publish/login", base_url=ORIGIN, headers=headers,
                        json={"platform": "bilibili"})
     assert busy.status_code == 409
+    assert busy.json["error"]["code"] == "CONFLICT"
     lock.release()
+
+
+def test_web_login_releases_gate_when_bridge_cannot_spawn(tmp_path):
+    local, _, _ = login_app(tmp_path, 'echo \'{"event":"qrcode"}\'\n')
+    flow = local.extensions['login_flow']
+    original = flow._popen
+
+    def broken(*args, **kwargs):
+        raise OSError('no exec')
+
+    flow._popen = broken
+    client, headers = browser(local)
+    assert client.post('/api/publish/login', base_url=ORIGIN, headers=headers,
+                       json={'platform': 'douyin'}).status_code == 500
+    flow._popen = original
+    # 启动失败不能把互斥锁永久占住。
+    assert client.post('/api/publish/login', base_url=ORIGIN, headers=headers,
+                       json={'platform': 'douyin'}).status_code == 202
+
+
+def test_web_login_reports_failure_detail(tmp_path):
+    local, _, _ = login_app(tmp_path,
+                            'echo \'{"event":"failed","detail":"二维码已被刷新"}\'\n')
+    client, headers = browser(local)
+    session_id = client.post("/api/publish/login", base_url=ORIGIN, headers=headers,
+                             json={"platform": "tencent"}).json["session_id"]
+    failed = wait_state(client, session_id, "failed")
+    assert failed["detail"] == "二维码已被刷新"
+    assert failed["qrcode"] == ""
+
+
+def test_web_login_times_out_and_releases_gate(tmp_path):
+    local, _, _ = login_app(tmp_path, 'sleep 5\n',
+                            publish_options={"login_timeout_seconds": 0.4})
+    client, headers = browser(local)
+    session_id = client.post("/api/publish/login", base_url=ORIGIN, headers=headers,
+                             json={"platform": "douyin"}).json["session_id"]
+    timed_out = wait_state(client, session_id, "timeout", attempts=40)
+    assert "超时" in timed_out["detail"]
+    # 超时后互斥锁必须还给下一个人。
+    retry = client.post("/api/publish/login", base_url=ORIGIN, headers=headers,
+                        json={"platform": "douyin"})
+    assert retry.status_code == 202 and retry.json["session_id"] != session_id
+
+
+def test_web_login_code_lands_in_sau_verify_code_file(tmp_path):
+    script = ('echo \'{"event":"qrcode"}\'\n'
+              'echo \'{"event":"awaiting_code","detail":"需要短信验证码"}\'\n'
+              'sleep 1\n'
+              'echo \'{"event":"success"}\'\n')
+    local, sau, _ = login_app(tmp_path, script)
+    client, headers = browser(local)
+    session_id = client.post("/api/publish/login", base_url=ORIGIN, headers=headers,
+                             json={"platform": "douyin"}).json["session_id"]
+    awaiting = wait_state(client, session_id, "awaiting_code")
+    assert awaiting["detail"] == "需要短信验证码"
+    written = client.post("/api/publish/login/code", base_url=ORIGIN, headers=headers,
+                          json={"session": session_id, "code": " 483920 "})
+    assert written.status_code == 200 and written.json["ok"] is True
+    code_file = sau / "verify_code.txt"
+    assert code_file.read_text(encoding="utf-8").strip() == "483920"
+    assert code_file.stat().st_mode & 0o077 == 0
+    assert client.post("/api/publish/login/code", base_url=ORIGIN, headers=headers,
+                       json={"session": session_id, "code": "bad code!"}).status_code == 400
+    assert client.get("/api/publish/login/status?session=missing", base_url=ORIGIN).status_code == 404
 
 
 def test_account_is_shared_across_all_channels(app):

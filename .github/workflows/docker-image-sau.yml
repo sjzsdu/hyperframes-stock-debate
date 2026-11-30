@@ -1,0 +1,83 @@
+name: Build stock-video SAU runtime image
+
+# 外置 SAU 运行时镜像。源码只从已校验的 git 基线快照导出，工作树里的
+# third_party/social-auto-upload 残留不是构建输入（见 ADR-004）。
+on:
+  push:
+    branches:
+      - main
+    tags:
+      - '**'
+  workflow_dispatch:
+    inputs:
+      extra_tag:
+        description: '可选的附加镜像 tag（默认只更新 latest）'
+        required: false
+        default: ''
+
+permissions:
+  contents: read
+
+concurrency:
+  group: stock-video-sau-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout (full history for git archive baseline)
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+
+      - name: Export verified SAU snapshot
+        # 脚本用 git archive --mtime + sha256 强校验；不匹配直接 fail，不构建。
+        env:
+          SAU_SRC: ${{ runner.temp }}/sau-src
+        run: |
+          python scripts/export_sau_runtime.py --destination "$SAU_SRC"
+          # 校验用 tar 不必进镜像；STOCKTALK_SOURCE.json 保留 sha 证据。
+          rm -f "$SAU_SRC/sau-source.tar"
+          cp runtime/sau-requirements.txt runtime/BROWSER_LIBS.md "$SAU_SRC/"
+          test -f "$SAU_SRC/sau_cli.py"
+          grep -q 'playwright==1.58.0' "$SAU_SRC/sau-requirements.txt"
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v3
+
+      - name: Login to Docker Hub
+        uses: docker/login-action@v3
+        with:
+          username: ${{ secrets.DOCKERHUB_USERNAME }}
+          password: ${{ secrets.DOCKERHUB_TOKEN }}
+
+      - name: Compute image tags
+        id: tags
+        shell: bash
+        env:
+          EXTRA_TAG: ${{ github.event.inputs.extra_tag }}
+        run: |
+          tags="sjzsdu/stock-video-sau:latest"
+          if [[ "${GITHUB_REF}" == refs/tags/* ]]; then
+            tags="${tags},sjzsdu/stock-video-sau:${GITHUB_REF_NAME}"
+          elif [[ -n "${EXTRA_TAG}" ]]; then
+            tags="${tags},sjzsdu/stock-video-sau:${EXTRA_TAG}"
+          fi
+          echo "tags=${tags}" >> "$GITHUB_OUTPUT"
+
+      - name: Build and push SAU runtime (linux/amd64)
+        uses: docker/build-push-action@v6
+        with:
+          context: ${{ runner.temp }}/sau-src
+          file: ${{ github.workspace }}/runtime/sau-runtime.Dockerfile
+          platforms: linux/amd64
+          push: true
+          tags: ${{ steps.tags.outputs.tags }}
+          cache-from: type=gha,scope=stock-video-sau
+          cache-to: type=gha,mode=max,scope=stock-video-sau

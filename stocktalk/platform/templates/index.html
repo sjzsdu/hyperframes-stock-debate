@@ -78,7 +78,23 @@
 </dialog>
 
 <!-- 渠道就绪向导 -->
-<dialog id="channel-wizard" class="wizard"><form method="dialog"><button class="wizard-close" aria-label="关闭">×</button></form><div class="wizard-body"><p class="eyebrow">渠道就绪向导</p><h2 id="wizard-title">平台</h2><p class="wizard-state" id="wizard-state"></p><p class="wizard-summary" id="wizard-summary"></p><div class="wizard-step"><span class="step-no">1</span><div><h3>在网页上直接登录</h3><p>点「开始登录」，服务端会打开浏览器窗口，扫码或确认即可；全程在网页上完成，无需接触主机。视频号在 Mac 微信在线时支持免扫码快捷登录。</p><button type="button" class="secondary" id="wizard-login">开始登录</button><p id="wizard-login-status" class="hint" hidden></p></div></div><div class="wizard-step"><span class="step-no">2</span><div><h3>回到页面复核</h3><p>登录完成后页面会自动重新检查；也可以手动点下面的按钮。超时不代表失效，复核即可。</p><button type="button" id="wizard-recheck">重新检查状态</button></div></div><p class="wizard-note" id="wizard-note">登录由服务端代为执行，浏览器窗口出现在运行工作台的机器上。</p></div></dialog>
+<dialog id="channel-wizard" class="wizard"><form method="dialog"><button class="wizard-close" aria-label="关闭">×</button></form><div class="wizard-body"><p class="eyebrow">渠道就绪向导</p><h2 id="wizard-title">平台</h2><p class="wizard-state" id="wizard-state"></p><p class="wizard-summary" id="wizard-summary"></p><div class="wizard-step"><span class="step-no">1</span><div><h3>在网页上直接登录</h3><p>点「开始登录」，网页会弹出二维码；用对应 App 扫码，遇到短信验证就填入验证码。全程不用接触服务主机。视频号在 Mac 微信在线时支持免扫码快捷登录。</p><button type="button" class="secondary" id="wizard-login">开始登录</button><p id="wizard-login-status" class="hint" hidden></p></div></div><div class="wizard-step"><span class="step-no">2</span><div><h3>回到页面复核</h3><p>登录完成后页面会自动重新检查；也可以手动点下面的按钮。超时不代表失效，复核即可。</p><button type="button" id="wizard-recheck">重新检查状态</button></div></div><p class="wizard-note" id="wizard-note">二维码由服务主机上的发布工具生成后回传到网页，cookie 仍留在服务端，不会显示在页面上。</p></div></dialog>
+
+<!-- 扫码登录：二维码 / 短信验证码 / 失败重试 -->
+<dialog id="login-dialog" class="sheet login-dialog">
+  <div class="sheet-form">
+    <div class="sheet-head"><div><p class="eyebrow">扫码登录</p><h2 id="login-title">等待二维码</h2></div><button type="button" class="icon-close" id="login-close" aria-label="关闭">×</button></div>
+    <div class="sheet-body login-body">
+      <p id="login-status" class="hint" role="status">正在准备二维码…</p>
+      <img id="login-qrcode" class="login-qrcode" alt="登录二维码" hidden>
+      <div id="login-code-box" class="login-code" hidden>
+        <label>短信验证码<input id="login-code" type="text" inputmode="numeric" autocomplete="one-time-code" maxlength="32" placeholder="收到后填入"></label>
+        <button type="button" id="login-code-submit" class="secondary">提交验证码</button>
+      </div>
+      <button type="button" id="login-retry" hidden>重试登录</button>
+    </div>
+  </div>
+</dialog>
 
 <!-- 任务详情弹窗 -->
 <dialog id="task-dialog" class="task-dialog">

@@ -10,7 +10,6 @@ import math
 from pathlib import Path
 import re
 import secrets
-import subprocess
 import sys
 import threading
 from uuid import uuid4
@@ -23,6 +22,7 @@ from stocktalk.modules.providers.oneapi import OneAPIClient, OneAPIRequestError,
 from stocktalk.modules.publisher import PLATFORM_LABELS, SauPublisher
 from stocktalk.pipeline import load_config
 from stocktalk.video_types import TypeCatalog, TypeContractError, bind_type
+from .login_flow import LoginFlow
 from .store import Conflict, Store
 from .worker import Worker
 
@@ -141,7 +141,7 @@ FAILURE_PLAYBOOK = {
     "LOCAL_ACTION_REQUIRED": {
         "category": "auth", "title": "需要登录", "retryable": False, "require_ack": False,
         "summary": "平台登录态失效或需要人工验证。",
-        "actions": ["到「发布渠道」页点开该平台，点「开始登录」", "在弹出的浏览器窗口完成扫码或确认，登录状态变绿后再补发"]},
+        "actions": ["到「发布渠道」页点开该平台，点「开始登录」", "在弹出的二维码窗口完成扫码或确认，登录状态变绿后再补发"]},
 }
 DEFAULT_PLAYBOOK = {
     "category": "other", "title": "任务未完成", "retryable": True, "require_ack": False,
@@ -354,6 +354,17 @@ def create_app(config=None, *, root=Path(".platform"), origin="http://127.0.0.1:
     get_models = models or provider.models
     worker = Worker(store, publisher_factory=publisher_factory, **({"pipeline_factory": pipeline_factory} if pipeline_factory else {}))
     app.extensions.update(store=store, worker=worker, catalog=catalog)
+
+    publish_cfg = config.get("publish", {}) or {}
+
+    def _invalidate_probe(platform, account):
+        # 登录成功后旧探活结论作废；前端紧接着会重新预检。
+        if app.extensions.get("probe_account") == account:
+            app.extensions.get("probe", {}).pop(platform, None)
+
+    app.extensions["login_flow"] = LoginFlow(
+        timeout=float(publish_cfg.get("login_timeout_seconds", 300)),
+        on_success=_invalidate_probe)
 
     @app.before_request
     def protect():
@@ -587,7 +598,7 @@ def create_app(config=None, *, root=Path(".platform"), origin="http://127.0.0.1:
                 "login_command": f"sau {platform} login" + suffix,
                 "next_action": {
                     "unavailable": "服务端未安装发布工具（SAU），网页无法发起登录；需在部署环境安装后再复核",
-                    "action_required": "点「开始登录」，在服务端弹出的浏览器窗口里扫码或确认即可，无需接触主机",
+                    "action_required": "点「开始登录」，在弹出的二维码窗口里用 App 扫码或确认即可，无需接触主机",
                     "unknown": "探活超时不等于登录失效，点「检查登录状态」复核",
                     "unchecked": "点「检查登录状态」做一次探活",
                     "ready": "无需操作，可以发布",
@@ -631,19 +642,31 @@ def create_app(config=None, *, root=Path(".platform"), origin="http://127.0.0.1:
         app.extensions["probe_checked_at"] = stamp
         return jsonify(tool_ready=True, account=account,
                        platforms={p: {"ok": bool(r["ok"]), "code": "READY" if r["ok"] else "LOCAL_ACTION_REQUIRED",
-                                      "message": "可发布" if r["ok"] else "需要登录：点开渠道卡片，用「开始登录」在浏览器窗口完成扫码"}
+                                      "message": "可发布" if r["ok"] else "需要登录：点开渠道卡片，用「开始登录」在弹出的二维码窗口完成扫码"}
                                   for p, r in checks.items()})
 
-    LOGIN_TIMEOUT_SECONDS = 300.0
+    def _login_runtime(publisher, sau):
+        """从 publish.sau_dir/sau_executable 推出桥脚本与 SAU venv 的 python。"""
+        configured = config.get("publish", {}) or {}
+        sau_dir = Path(getattr(publisher, "sau_dir", None) or configured.get("sau_dir")
+                       or Path.home() / ".local/share/stocktalk/sau").expanduser()
+        if not sau_dir.is_absolute():
+            sau_dir = sau_dir.resolve()
+        python_exe = sau_dir / ".venv" / "bin" / "python"
+        executable = Path(str(sau))
+        if executable.is_absolute() and executable.name == "sau":
+            # 与 sau_executable 同一个 venv，避免桥脚本和发布器读到两套 SAU。
+            python_exe = executable.with_name("python")
+        bridge = Path(__file__).resolve().parents[2] / "runtime" / "sau_login_bridge.py"
+        return sau_dir, python_exe, bridge
 
     @app.post("/api/publish/login")
     def publish_login():
-        """网页一键登录：服务端代为执行 ``sau <platform> login``。
+        """起一个后台登录会话，立刻返回 session_id；二维码/验证码走轮询接口。
 
-        Web 用户接触不到服务主机，向导里不再提供要手动敲的命令——
-        登录由服务进程发起，浏览器窗口开在服务端（本机部署即弹在用户面前），
-        用户只负责扫码或确认。非 default 账号必须显式带 --account，
-        否则 sau 会把登录写进 default，切换了也白切。
+        服务端没有显示环境，浏览器窗口与终端二维码用户都看不到，所以改为
+        SAU venv 里的桥脚本把二维码 png 读成 data URL、把短信挑战变成事件。
+        同一时刻只允许一个会话，沿用 login_lock；冲突返回结构化 409。
         """
         data = request.get_json(silent=True) or {}
         if not isinstance(data, dict):
@@ -662,36 +685,59 @@ def create_app(config=None, *, root=Path(".platform"), origin="http://127.0.0.1:
                            account=account,
                            message="服务端没有可用的发布工具（SAU），无法发起登录",
                            detail=str(exc))
+        sau_dir, python_exe, bridge = _login_runtime(publisher, sau)
+        if not python_exe.is_file() or not bridge.is_file():
+            return jsonify(tool_ready=False, ok=False, code="DEPENDENCY_MISSING",
+                           account=account,
+                           message="外置 SAU 运行时缺少登录桥或 venv python，无法发起网页登录",
+                           detail=str(python_exe))
         lock = app.extensions.setdefault("login_lock", threading.Lock())
         if not lock.acquire(blocking=False):
             raise Conflict("已有登录流程正在进行，请等它结束后再试")
         try:
-            command = [sau, platform, "login", "--account", account]
-            try:
-                completed = subprocess.run(
-                    command, cwd=getattr(publisher, "workdir", None) or Path.cwd(),
-                    text=True, encoding="utf-8", errors="replace",
-                    # stdin 置空：sau 拿不到 tty 会改走 verify_code.txt 路径，
-                    # 不会卡在自己的 input() 上等一个没人看的提示符。
-                    stdin=subprocess.DEVNULL, capture_output=True,
-                    timeout=LOGIN_TIMEOUT_SECONDS)
-            except subprocess.TimeoutExpired:
-                return jsonify(tool_ready=True, ok=False, account=account,
-                               message=f"登录超时（{LOGIN_TIMEOUT_SECONDS:g}s 未完成）——"
-                                       "浏览器窗口可能仍在等待扫码，请关闭后重试")
-            except (OSError, subprocess.SubprocessError) as exc:
-                return jsonify(tool_ready=True, ok=False, account=account,
-                               message=f"登录进程启动失败：{exc}")
-            ok = completed.returncode == 0
-            if ok:
-                # 登录态变了，该平台旧探活结论作废；前端成功后会立即重新预检。
-                app.extensions.get("probe", {}).pop(platform, None)
-            detail = ((completed.stdout or "") + (completed.stderr or "")).strip()
-            return jsonify(tool_ready=True, ok=ok, account=account,
-                           detail=detail[-300:] or ("登录成功" if ok else "登录未成功"),
-                           message="登录成功" if ok else "登录未成功，请重试或查看详情")
-        finally:
+            owner = session.get("login_owner") or secrets.token_urlsafe(24)
+            session["login_owner"] = owner
+            headless = bool((config.get("publish", {}) or {}).get("headless", True))
+            command = [str(python_exe), str(bridge),
+                       "--platform", platform, "--account", account,
+                       "--circuit-dir", str(sau_dir),
+                       "--headless" if headless else "--headed"]
+            login = app.extensions["login_flow"].start(
+                platform=platform, account=account, owner=owner,
+                command=command, cwd=sau_dir, code_path=sau_dir / "verify_code.txt",
+                release=lock.release)
+            return jsonify(session_id=login.session_id, tool_ready=True,
+                           platform=platform, account=account), 202
+        except Exception:
             lock.release()
+            raise
+
+    @app.get("/api/publish/login/status")
+    def publish_login_status():
+        """登录会话状态；二维码是 data URL，cookie json 绝不回传前端。"""
+        try:
+            result = app.extensions["login_flow"].status(
+                request.args.get("session", ""), session.get("login_owner", ""))
+        except LookupError:
+            abort(404)
+        return jsonify(result)
+
+    @app.post("/api/publish/login/code")
+    def publish_login_code():
+        """把短信验证码写进 SAU 运行时根目录的 verify_code.txt。"""
+        data = request.get_json(silent=True) or {}
+        if not isinstance(data, dict):
+            raise ValueError("请求体必须是对象")
+        raw = data.get("code")
+        try:
+            result = app.extensions["login_flow"].submit_code(
+                str(data.get("session") or ""), session.get("login_owner", ""),
+                raw if isinstance(raw, str) else "")
+        except LookupError:
+            abort(404)
+        except ValueError as exc:
+            raise ValueError(str(exc)) from exc
+        return jsonify(result)
 
     @app.route("/api/tasks/<task_id>/publications", methods=["GET", "POST"])
     def publications(task_id):
@@ -757,6 +803,7 @@ def main(argv=None):
     if not recovery:
         worker.start()
     atexit.register(worker.close)
+    atexit.register(app.extensions["login_flow"].close)
     print(f"Stocktalk 0.1.0 API {API_VERSION}: {origin} · data={root} · demo={args.demo}", flush=True)
     from waitress import serve
     import signal

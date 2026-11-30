@@ -8,6 +8,7 @@
   interface VideoType {id:string; display_name:string; status:string}
   interface Diagnosis {code:string; title:string; summary:string; category:string; retryable:boolean; require_ack:boolean; actions:string[]}
   interface Channel {id:string;label:string;state:string;message:string;checked_at?:string;next_action?:string}
+  interface LoginStatus {state:string;qrcode:string;detail:string;platform:string;account:string}
   interface Selectors {
     'meta[name="csrf-token"]': HTMLMetaElement;
     '#type': HTMLSelectElement; '#filter-type':HTMLSelectElement; '#model':HTMLSelectElement;
@@ -20,6 +21,9 @@
     '#channels-summary':HTMLParagraphElement; '#wizard-title':HTMLHeadingElement;
     '#wizard-state':HTMLParagraphElement; '#wizard-summary':HTMLParagraphElement;
     '#wizard-login':HTMLButtonElement; '#wizard-login-status':HTMLParagraphElement; '#wizard-recheck':HTMLButtonElement;
+    '#login-dialog':HTMLDialogElement; '#login-title':HTMLHeadingElement; '#login-status':HTMLParagraphElement;
+    '#login-qrcode':HTMLImageElement; '#login-code-box':HTMLDivElement; '#login-code':HTMLInputElement;
+    '#login-code-submit':HTMLButtonElement; '#login-retry':HTMLButtonElement; '#login-close':HTMLButtonElement;
     '#notice':HTMLDivElement; '#dialog-notice':HTMLDivElement; '#create-notice':HTMLDivElement;
     '#create-dialog':HTMLDialogElement; '#close-create':HTMLButtonElement;
     '#task-list':HTMLDivElement; '#task-stats':HTMLDivElement;
@@ -364,27 +368,92 @@
       if (refreshed) { wizardChannel = refreshed; openWizard(refreshed); }
     }
   }
-  // 一键登录：服务端代执行 sau login，浏览器窗口弹在服务端；用户只扫码或确认。
-  $("#wizard-login").onclick = async () => {
-    if (!wizardChannel) return;
-    const button = $("#wizard-login") as HTMLButtonElement;
-    const status = $("#wizard-login-status");
-    button.disabled = true;
-    status.hidden = false;
-    status.textContent = "正在发起登录…请在弹出的浏览器窗口完成扫码或确认（最长约 5 分钟）。";
-    try {
-      const r = await api<{ok:boolean;message?:string;detail?:string}>("/api/publish/login",
-        {platform:wizardChannel.id,account:unifiedAccount});
-      if (r.ok) {
-        status.textContent = "登录成功，正在复核状态…";
-        await checkChannels();
-      } else {
-        status.textContent = `${r.message || "登录未成功"}${r.detail ? "：" + r.detail : ""}`;
-      }
+  // 扫码登录：起后台会话 → 弹窗展示二维码 → 2s 轮询；验证码与重试都在弹窗内。
+  let loginSession:string|null = null;
+  let loginTimer:number|null = null;
+  function stopLoginPolling() {
+    if (loginTimer !== null) { window.clearInterval(loginTimer); loginTimer = null; }
+  }
+  function loginFailed(text:string) {
+    $("#login-status").textContent = text;
+    $("#login-retry").hidden = false;
+    $("#login-code-box").hidden = true;
+  }
+  function openLoginDialog(label:string) {
+    stopLoginPolling();
+    loginSession = null;
+    $("#login-title").textContent = `${label} · 扫码登录`;
+    $("#login-status").textContent = "正在准备二维码…";
+    $("#login-qrcode").hidden = true;
+    $("#login-qrcode").removeAttribute("src");
+    $("#login-code-box").hidden = true;
+    $("#login-code").value = "";
+    $("#login-retry").hidden = true;
+    $("#login-dialog").showModal();
+  }
+  async function pollLogin() {
+    if (!loginSession) return;
+    const s = await api<LoginStatus>("/api/publish/login/status?session="+encodeURIComponent(loginSession));
+    const label = channels.find(c=>c.id===s.platform)?.label || s.platform || "平台";
+    $("#login-title").textContent = `${label} · 扫码登录`;
+    $("#login-status").textContent = s.detail || "正在等待登录…";
+    if (s.qrcode) { $("#login-qrcode").src = s.qrcode; $("#login-qrcode").hidden = false; }
+    if (s.state === "awaiting_code") {
+      $("#login-code-box").hidden = false;
+      ($("#login-code") as HTMLInputElement).focus();
+    } else if (s.state === "qrcode") {
+      $("#login-code-box").hidden = true;
     }
-    catch(e) { status.textContent = message(e); }
-    finally { button.disabled = wizardChannel?.state === "unavailable"; }
+    if (s.state === "success") {
+      stopLoginPolling();
+      $("#login-dialog").close();
+      wizardChannel = null;
+      notice(`${label} 登录成功，正在复核状态…`);
+      await checkChannels();
+    } else if (s.state === "failed" || s.state === "timeout") {
+      stopLoginPolling();
+      loginFailed(s.detail || (s.state === "timeout" ? "登录超时，请重试" : "登录未成功，请重试"));
+    }
+  }
+  async function startLogin() {
+    if (!wizardChannel) return;
+    const channel = wizardChannel;
+    const button = $("#wizard-login") as HTMLButtonElement;
+    const inline = $("#wizard-login-status");
+    button.disabled = true;
+    inline.hidden = false;
+    inline.textContent = "正在发起登录…二维码会在弹窗里显示。";
+    openLoginDialog(channel.label);
+    try {
+      const r = await api<{session_id:string}>("/api/publish/login",{platform:channel.id,account:unifiedAccount});
+      loginSession = r.session_id;
+      await pollLogin();
+      // 成功/失败时 pollLogin 已停轮询并（成功时）关闭弹窗。
+      if (loginSession) loginTimer = window.setInterval(() => {
+        pollLogin().catch(e => { stopLoginPolling(); loginFailed(message(e)); });
+      }, 2000);
+    } catch(e) {
+      stopLoginPolling();
+      loginFailed(message(e));
+    } finally {
+      button.disabled = channel.state === "unavailable";
+    }
+  }
+  $("#wizard-login").onclick = () => { startLogin().catch(e=>notice(message(e))); };
+  $("#login-code-submit").onclick = async () => {
+    if (!loginSession) return;
+    const code = ($("#login-code") as HTMLInputElement).value.trim();
+    if (!code) { $("#login-status").textContent = "请先输入验证码"; return; }
+    try {
+      await api("/api/publish/login/code",{session:loginSession,code});
+      ($("#login-code") as HTMLInputElement).value = "";
+      $("#login-code-box").hidden = true;
+      $("#login-status").textContent = "验证码已提交，正在等待登录完成…";
+    } catch(e) { $("#login-status").textContent = message(e); }
   };
+  $("#login-retry").onclick = () => { $("#login-dialog").close(); startLogin().catch(e=>notice(message(e))); };
+  $("#login-close").onclick = () => $("#login-dialog").close();
+  $("#login-dialog").addEventListener("close", () => { stopLoginPolling(); loginSession = null; });
   $("#wizard-recheck").onclick = () => checkChannels().catch(e=>notice(message(e)));
 
   function updateStats(tasks:Task[]) {

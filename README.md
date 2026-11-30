@@ -615,6 +615,13 @@ tangulunjin --daemon-status && tangulunjin --daemon-install
 `$HOME/.local/share/stocktalk/sau`，通过浏览器自动化登录并上传）。默认发布平台：抖音、B站、快手、视频号、
 百家号（小红书登录/上传能力保留，默认不在发布列表里）。
 
+### 容器部署：外置 SAU 运行时镜像
+
+- 镜像 `sjzsdu/stock-video-sau:latest`（linux/amd64），push main 更新 latest、push tag 同时推同名版本 tag；源码只从校验过的 `e9cddcc` git 快照导出。
+- 镜像只自包含 `/opt/sau`（SAU 源码 + `.venv`（含 `bin/sau`）+ `.browsers`）；deploy 用 `docker run --rm -v <dir>:/export --entrypoint sh sjzsdu/stock-video-sau:latest -c 'cp -a /opt/sau/. /export/'` 导出后挂进主容器。系统库/字体由主镜像提供，对照清单见 `runtime/BROWSER_LIBS.md`。
+- 网页扫码登录是异步会话，deploy 侧按以下契约对接：`POST /api/publish/login` 立即返回 `{session_id}`；`GET /api/publish/login/status?session=<id>` 返回 `{state,qrcode,detail,platform,account}`（`state` = `pending|qrcode|success|awaiting_code|failed|timeout`，`qrcode` 是 `data:image/png;base64,...`）；`POST /api/publish/login/code` 收 `{session,code}` 写入 `<sau_dir>/verify_code.txt`。同一时刻只允许一个会话，冲突返回 409 `{"error":{"code":"CONFLICT",...}}`。
+- 仍读 `publish.sau_dir` / `sau_executable` / `account` / `headless`；可选 `publish.login_timeout_seconds` 覆盖默认 300s。cookie json 留在服务端 cookies 目录，不回传网页。
+
 **首次使用：逐平台扫码登录一次（cookie 会保存，之后无需再登录）：**
 
 ```bash
@@ -833,6 +840,7 @@ output:
 │   │   ├── desktop.py             #   tangulunjin-desktop：pywebview 外壳
 │   │   ├── worker.py              #   串行执行器：以 publish=False 出片，发布另行触发
 │   │   ├── store.py               #   SQLite 账本：短事务、不可变成品、显式恢复
+│   │   ├── login_flow.py          #   后台登录会话：读 SAU 桥事件流、二维码 data URL、验证码
 │   │   ├── demo.py                #   --demo 离线验收夹具（绝不作为生产回落）
 │   │   ├── templates/index.html   #   工作台页面
 │   │   └── static/                #   workbench.js（由 frontend/ 编译）+ workbench.css
@@ -844,6 +852,9 @@ output:
 ├── examples/video_types/          # 类型扩展示例 market-brief（server / verify / 测试硬编码引用）
 ├── scripts/                       # verify_platform|verify_types|verify_errors、export_sau_runtime，及 _ 前缀一次性 A/B 实验
 ├── runtime/sau-requirements.txt   # 外置 SAU 快照的补充依赖（export_sau_runtime.py 写入安装指令）
+├── runtime/sau-runtime.Dockerfile # 外置 SAU 运行时镜像 sjzsdu/stock-video-sau
+├── runtime/sau_login_bridge.py    # 登录桥：SAU 事件 → stdout JSON 行（二维码/短信/结果）
+├── runtime/BROWSER_LIBS.md        # 浏览器系统库对照清单（主镜像负责 apt 依赖）
 ├── docs/platform-validation.md    # 首版本机实施验证记录
 ├── evidence/                      # 验收原始产物（截图 / JSON，29 项，被 ACCEPTANCE 引用）
 ├── ADR/                           # 5 篇架构决策记录（001 共享本地服务 … 005 任务存储）

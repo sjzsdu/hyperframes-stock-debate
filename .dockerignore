@@ -8,6 +8,10 @@
 !stocktalk/**
 !docker
 !docker/**
+# 登录桥脚本是纯 stdlib + 运行时注入的 SAU 模块，进主镜像才找得到；
+# 运行时镜像的 Dockerfile/依赖清单不进主镜像。
+!runtime
+!runtime/sau_login_bridge.py
 
 # 源码缓存不进上下文（最后匹配优先）。
 stocktalk/**/__pycache__/
