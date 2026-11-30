@@ -6,4 +6,4 @@ if [[ "${1:-}" == "--yes" && "${2:-}" == "hyperframes" ]]; then
     shift 2
     exec /usr/local/bin/hyperframes "$@"
 fi
-exec /usr/local/bin/npx.real "$@"
+exec node /usr/local/lib/node_modules/npm/bin/npx-cli.js "$@"

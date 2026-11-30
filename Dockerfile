@@ -75,11 +75,13 @@ RUN groupadd -g "${APP_GID}" stocktalk \
 
 COPY docker/entrypoint.sh /usr/local/bin/stocktalk-entrypoint
 COPY docker/nginx.conf.template /etc/nginx/stocktalk/nginx.conf.template
-# 保留真 npx，再用薄 shim 接管 `npx --yes hyperframes ...`：现代 npx 即使 PATH 上有
-# 全局包也会去 registry 安装，shim 使构建期固定的版本在渲染时零下载。
-RUN cp -a /usr/local/bin/npx /usr/local/bin/npx.real
+# 用薄 shim 接管 `npx --yes hyperframes ...`：现代 npx 即使 PATH 上有全局包也会去
+# registry 安装，shim 使构建期固定的版本在渲染时零下载；其它 npx 调用转给 npm 自带
+# 的 npx-cli.js。注意 /usr/local/bin/npx 原本是指向 npx-cli.js 的软链，直接 COPY
+# 会顺着软链把 npm 的 CLI 覆盖成 shim，造成无限递归（CI 实锤：npx --version 挂住）。
+RUN rm -f /usr/local/bin/npx
 COPY docker/npx-shim /usr/local/bin/npx
-RUN chmod 0755 /usr/local/bin/stocktalk-entrypoint /usr/local/bin/npx /usr/local/bin/npx.real
+RUN chmod 0755 /usr/local/bin/stocktalk-entrypoint /usr/local/bin/npx
 
 ENV PYTHONUNBUFFERED=1 \
     PYTHONDONTWRITEBYTECODE=1 \
