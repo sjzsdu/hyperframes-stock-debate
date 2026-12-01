@@ -22,9 +22,10 @@ import threading
 import time
 from typing import Any, Callable
 
-TERMINAL_STATES = frozenset({"success", "failed", "timeout"})
+TERMINAL_STATES = frozenset({"success", "failed", "timeout", "cancelled"})
 ACTIVE_STATES = frozenset({"pending", "qrcode", "awaiting_code"})
 CODE_PATTERN = re.compile(r"^[A-Za-z0-9_-]{1,32}$")
+ACTION_TYPES = frozenset({"refresh", "click"})
 DEFAULT_TIMEOUT = 300.0
 MAX_QR_BYTES = 2 * 1024 * 1024
 
@@ -39,9 +40,13 @@ class LoginSession:
     detail: str = "登录已启动，正在等待二维码…"
     qrcode: str = ""
     code_path: Path | None = None
+    action_path: Path | None = None
     process: subprocess.Popen | None = None
     started: float = field(default_factory=time.monotonic)
     log_tail: str = ""
+    # 活页面画面走独立图片接口，不塞进轮询 JSON；版本号变化才让前端换 src。
+    page_view: str = ""
+    view_version: int = 0
 
     def public(self) -> dict[str, Any]:
         return {
@@ -50,6 +55,7 @@ class LoginSession:
             "detail": self.detail,
             "platform": self.platform,
             "account": self.account,
+            "view_version": self.view_version,
         }
 
 
@@ -67,11 +73,12 @@ class LoginFlow:
 
     def start(self, *, platform: str, account: str, owner: str, command: list[str],
               cwd: Path, code_path: Path, release: Callable[[], None],
-              session_id: str | None = None) -> LoginSession:
+              session_id: str | None = None, action_path: Path | None = None) -> LoginSession:
         """Spawn the bridge and return immediately.  ``release`` is the gate lock."""
         session = LoginSession(
             session_id=session_id or secrets.token_urlsafe(18),
-            platform=platform, account=account, owner=owner, code_path=code_path)
+            platform=platform, account=account, owner=owner,
+            code_path=code_path, action_path=action_path)
         with self._lock:
             self._sessions[session.session_id] = session
             self._prune()
@@ -122,6 +129,52 @@ class LoginFlow:
             pass
         return {"ok": True, "state": session.state}
 
+    def submit_action(self, session_id: str, owner: str, action: dict[str, Any]) -> dict[str, Any]:
+        """给桥脚本发一条页面内指令：刷新二维码，或在活页面上按坐标点击。"""
+        session = self._find(session_id, owner)
+        if session.state in TERMINAL_STATES:
+            raise ValueError("本次登录已结束，请重新发起登录后再操作")
+        if not isinstance(action, dict) or action.get("type") not in ACTION_TYPES:
+            raise ValueError("不支持的登录操作")
+        payload: dict[str, Any] = {"type": action["type"]}
+        if action["type"] == "click":
+            try:
+                x, y = float(action["x"]), float(action["y"])
+            except (KeyError, TypeError, ValueError):
+                raise ValueError("点击坐标不合法") from None
+            if not (0 <= x <= 4000 and 0 <= y <= 4000):
+                raise ValueError("点击坐标超出页面范围")
+            payload.update(x=x, y=y)
+        if session.action_path is None:
+            raise ValueError("登录会话未配置页面指令通道")
+        path = session.action_path
+        path.parent.mkdir(parents=True, exist_ok=True)
+        tmp = path.with_name(path.name + ".tmp")
+        tmp.write_text(json.dumps(payload, ensure_ascii=False), encoding="utf-8")
+        tmp.replace(path)  # 原子替换，桥脚本不会读到半截 JSON
+        return {"ok": True, "state": session.state}
+
+    def cancel(self, session_id: str, owner: str) -> dict[str, Any]:
+        """用户关掉登录弹窗就立刻收工，别让互斥锁和浏览器再空转 5 分钟。"""
+        session = self._find(session_id, owner)
+        if session.state in TERMINAL_STATES:
+            return {"ok": True, "state": session.state}
+        if session.process is not None and session.process.poll() is None:
+            self._kill(session.process)
+        self._finish(session, "cancelled", "已取消登录，可以立即重新发起")
+        return {"ok": True, "state": "cancelled"}
+
+    def view(self, session_id: str, owner: str) -> tuple[bytes, str] | None:
+        """活页面 JPEG；没有画面时返回 None（前端据 view_version 判断要不要请求）。"""
+        session = self._find(session_id, owner)
+        url = session.page_view
+        if not url.startswith("data:image/jpeg;base64,"):
+            return None
+        try:
+            return base64.b64decode(url.split(",", 1)[1], validate=True), "image/jpeg"
+        except (ValueError, TypeError):
+            return None
+
     def _find(self, session_id: str, owner: str) -> LoginSession:
         with self._lock:
             session = self._sessions.get(session_id or "")
@@ -168,6 +221,15 @@ class LoginFlow:
             if session.state in ACTIVE_STATES:
                 session.state = "awaiting_code"
                 session.detail = str(event.get("detail") or "需要短信验证码，请在下方输入")
+        elif name == "page_view":
+            url = event.get("image_data_url")
+            if isinstance(url, str) and url.startswith("data:image/") and len(url) <= MAX_QR_BYTES:
+                session.page_view = url
+                session.view_version += 1
+        elif name == "status":
+            # 二维码刷新 / 页面点击的回执：只更新文案，不改会话状态。
+            if session.state in ACTIVE_STATES:
+                session.detail = str(event.get("detail") or session.detail)[:800]
         elif name == "success":
             self._finish(session, "success",
                          str(event.get("detail") or "登录成功，正在复核状态…"))
@@ -198,8 +260,9 @@ class LoginFlow:
                 if time.monotonic() < deadline:
                     continue
                 self._kill(process)
+                tail = f"；服务端日志：{session.log_tail}" if session.log_tail else ""
                 self._finish(session, "timeout",
-                             f"登录超时（{self.timeout:g}s 未完成）——二维码可能已失效，请重试")
+                             f"登录超时（{self.timeout:g}s 未完成）——二维码可能已失效，请重试" + tail)
                 return
 
         watcher = threading.Thread(target=watchdog, name="sau-login-timeout", daemon=True)

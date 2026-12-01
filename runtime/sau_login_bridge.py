@@ -14,7 +14,9 @@ from __future__ import annotations
 
 import argparse
 import asyncio
+import base64
 import contextlib
+import hashlib
 import json
 import os
 from pathlib import Path
@@ -31,7 +33,13 @@ EVENT_STREAM = sys.stdout
 _EVENT_LOCK = threading.Lock()
 _QR_PATHS: set[Path] = set()
 _CODE_FILE: Path | None = None
+_ACTION_FILE: Path | None = None
 _MAX_DETAIL = 600
+# 活页面画面：只在内容变化且距上一张超过 VIEW_MIN_INTERVAL 时回传，避免每轮刷屏。
+_VIEW_HASH = ""
+_VIEW_AT = 0.0
+VIEW_MIN_INTERVAL = 4.0
+VIEW_MAX_BYTES = 700_000
 
 # 这些平台的 setup/cookie_gen 支持 qrcode_callback；其余平台走 cookies 目录轮询。
 CALLBACK_PLATFORMS = frozenset({
@@ -100,6 +108,73 @@ def _clear_code() -> None:
         pass
 
 
+def _read_action() -> dict:
+    """网页发来的单条指令（刷新二维码 / 在活页面上点坐标）；读到即消费。"""
+    if _ACTION_FILE is None:
+        return {}
+    try:
+        raw = _ACTION_FILE.read_text(encoding="utf-8")
+    except OSError:
+        return {}
+    try:
+        _ACTION_FILE.unlink()
+    except OSError:
+        pass
+    try:
+        value = json.loads(raw)
+    except (ValueError, TypeError):
+        return {}
+    return value if isinstance(value, dict) else {}
+
+
+def _action_coords(action: dict) -> tuple[float, float] | None:
+    """坐标只接受合理范围内的有限数，拒绝把网页输入直接喂给鼠标事件。"""
+    try:
+        x, y = float(action["x"]), float(action["y"])
+    except (KeyError, TypeError, ValueError):
+        return None
+    if not (0 <= x <= 4000 and 0 <= y <= 4000):
+        return None
+    return x, y
+
+
+async def _emit_page_view(page: Any, *, force: bool = False) -> None:
+    """把服务端那个活页面的当前画面回传给网页。
+
+    网页只显示二维码 PNG 时，用户看不到「二维码已失效 / 请点确认 / 滑块」，
+    扫码后遇到风控只能干等到超时。这里用 JPEG 缩图把活页面带上去，
+    配合 login_action.json 的点击指令，网页就能接住页面内的交互。
+    """
+    global _VIEW_HASH, _VIEW_AT
+    now = time.monotonic()
+    if not force and now - _VIEW_AT < VIEW_MIN_INTERVAL:
+        return
+    try:
+        data = await page.screenshot(type="jpeg", quality=45)
+    except Exception:
+        return
+    _VIEW_AT = now
+    if not data or len(data) > VIEW_MAX_BYTES:
+        return
+    digest = hashlib.sha1(data).hexdigest()
+    if digest == _VIEW_HASH:
+        return
+    _VIEW_HASH = digest
+    emit("page_view", image_data_url="data:image/jpeg;base64," +
+         base64.b64encode(data).decode("ascii"))
+
+
+def _login_max_checks(timeout_seconds: float, poll_interval: int = 3,
+                      setup_reserve: float = 12.0, guard: float = 25.0) -> int:
+    """桥脚本必须比服务端 watchdog 早收尾，否则带诊断的 timeout 事件永远发不出来。
+
+    原实现里 SAU 自己要等 100×3s=300s，加上抓二维码约 10s，而服务端 300s
+    就 SIGKILL —— 用户只看到空泛的「登录超时」，拿不到「最后页面 / 风控」提示。
+    """
+    budget = max(float(poll_interval), float(timeout_seconds) - guard - setup_reserve)
+    return max(1, int(budget // poll_interval))
+
+
 def _cleanup_qrcodes() -> None:
     """登录结束即删临时二维码；cookie json 是账号资产，绝不在这里删。"""
     try:
@@ -149,7 +224,27 @@ async def _wait_douyin_with_code(page: Any, account_file: str, qrcode_info: dict
     qrcode_path = Path(qrcode_info.get("image_path") or "") or None
     original_url = page.url
     saw_2fa = False
+    refreshes = 0
     for _ in range(max_checks):
+        # 网页指令优先：刷新二维码、在活页面上点坐标（确认登录 / 风控 / 失效提示）。
+        action = _read_action()
+        if action.get("type") == "refresh":
+            try:
+                qrcode_info = await douyin._save_douyin_qrcode(
+                    page, account_file, qrcode_path, qrcode_callback=qrcode_callback)
+                qrcode_path = Path(qrcode_info.get("image_path") or "") or None
+                refreshes += 1
+                emit("status", detail="二维码已刷新，请用 App 重新扫描")
+            except Exception as exc:
+                emit("status", detail=f"刷新二维码失败：{exc}")
+        elif action.get("type") == "click":
+            coords = _action_coords(action)
+            if coords is not None:
+                try:
+                    await page.mouse.click(*coords)
+                except Exception as exc:
+                    emit("status", detail=f"页面点击失败：{exc}")
+        await _emit_page_view(page)
         if context is not None:
             try:
                 cookies = await context.cookies()
@@ -194,7 +289,9 @@ async def _wait_douyin_with_code(page: Any, account_file: str, qrcode_info: dict
     waited = max_checks * poll_interval
     return douyin._build_login_result(
         False, "timeout",
-        f"等待扫码登录超时（{waited // 60} 分钟）。若手机已确认仍超时，可能是风控验证，请重试。",
+        f"等待扫码登录超时（约 {waited // 60} 分钟，期间刷新二维码 {refreshes} 次）。"
+        f"若手机已点「确认登录」仍超时，多半触发了风控：请在网页的浏览器画面里按提示点一下，"
+        f"或点「刷新二维码」重来。最后页面：{page.url}",
         account_file, qrcode_info, page.url)
 
 
@@ -377,12 +474,21 @@ def _bilibili_login(account_file: Path, root: Path) -> dict:
     return {"success": ok, "message": detail}
 
 
-async def _login(platform: str, account: str, circuit_dir: str, headless: bool) -> int:
+async def _login(platform: str, account: str, circuit_dir: str, headless: bool,
+                 timeout_seconds: float = 300.0) -> int:
     root = Path(circuit_dir).expanduser().resolve()
     cookies = root / "cookies"
     cookies.mkdir(parents=True, exist_ok=True)
-    global _CODE_FILE
+    global _CODE_FILE, _ACTION_FILE, _VIEW_HASH, _VIEW_AT
     _CODE_FILE = root / "verify_code.txt"
+    _ACTION_FILE = root / "login_action.json"
+    _VIEW_HASH, _VIEW_AT = "", 0.0
+    # 上一轮遗留的指令不能带进新会话（例如旧的「刷新」会打到刚生成的二维码上）。
+    for stale in (_ACTION_FILE, _CODE_FILE):
+        try:
+            stale.unlink()
+        except OSError:
+            pass
     account_file = cookies / f"{platform}_{account}.json"
 
     stop = threading.Event()
@@ -402,7 +508,8 @@ async def _login(platform: str, account: str, circuit_dir: str, headless: bool) 
             from uploader.douyin_uploader import main as douyin
             douyin._wait_for_douyin_login = _wait_douyin_with_code
             result = await douyin.douyin_cookie_gen(
-                str(account_file), qrcode_callback=qrcode_callback, headless=headless)
+                str(account_file), qrcode_callback=qrcode_callback, headless=headless,
+                max_checks=_login_max_checks(timeout_seconds))
         elif platform == "kuaishou":
             from uploader.ks_uploader import main as kuaishou
             result = await kuaishou.ks_setup(
@@ -457,6 +564,11 @@ async def _login(platform: str, account: str, circuit_dir: str, headless: bool) 
         stop.set()
         if watcher is not None:
             watcher.join(timeout=1)
+        if _ACTION_FILE is not None:
+            try:
+                _ACTION_FILE.unlink()
+            except OSError:
+                pass
         _cleanup_qrcodes()
 
 
@@ -466,13 +578,16 @@ def main() -> None:
     parser.add_argument("--account", default="default")
     parser.add_argument("--circuit-dir", required=True,
                         help="SAU runtime root containing cookies/ and verify_code.txt")
+    parser.add_argument("--timeout-seconds", type=float, default=300.0,
+                        help="服务端登录会话的 watchdog 预算；桥脚本会提前收尾并回传诊断")
     mode = parser.add_mutually_exclusive_group()
     mode.add_argument("--headless", dest="headless", action="store_true")
     mode.add_argument("--headed", dest="headless", action="store_false")
     parser.set_defaults(headless=True)
     args = parser.parse_args()
     with contextlib.redirect_stdout(sys.stderr):
-        code = asyncio.run(_login(args.platform, args.account, args.circuit_dir, args.headless))
+        code = asyncio.run(_login(args.platform, args.account, args.circuit_dir,
+                                  args.headless, args.timeout_seconds))
     raise SystemExit(code)
 
 

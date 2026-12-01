@@ -18,7 +18,7 @@ import time
 from typing import Any
 from uuid import uuid4
 
-from flask import Flask, abort, jsonify, render_template, request, send_file, session
+from flask import Flask, Response, abort, jsonify, render_template, request, send_file, session
 from werkzeug.exceptions import HTTPException
 
 from stocktalk.modules.arcs import arcs_for_format
@@ -900,14 +900,18 @@ def create_app(config=None, *, root=Path(".platform"), origin="http://127.0.0.1:
             owner = session.get("login_owner") or secrets.token_urlsafe(24)
             session["login_owner"] = owner
             headless = bool((config.get("publish", {}) or {}).get("headless", True))
+            flow = app.extensions["login_flow"]
+            # 把 watchdog 预算告诉桥脚本：它要提前收尾，才能把带「最后页面/风控」
+            # 的诊断 timeout 事件发回来，而不是被 300s 硬杀成一句空泛提示。
             command = [str(python_exe), str(bridge),
                        "--platform", platform, "--account", account,
                        "--circuit-dir", str(sau_dir),
+                       "--timeout-seconds", f"{flow.timeout:g}",
                        "--headless" if headless else "--headed"]
-            login = app.extensions["login_flow"].start(
+            login = flow.start(
                 platform=platform, account=account, owner=owner,
                 command=command, cwd=sau_dir, code_path=sau_dir / "verify_code.txt",
-                release=lock.release)
+                action_path=sau_dir / "login_action.json", release=lock.release)
             return jsonify(session_id=login.session_id, tool_ready=True,
                            platform=platform, account=account), 202
         except Exception:
@@ -940,6 +944,48 @@ def create_app(config=None, *, root=Path(".platform"), origin="http://127.0.0.1:
         except ValueError as exc:
             raise ValueError(str(exc)) from exc
         return jsonify(result)
+
+    @app.post("/api/publish/login/action")
+    def publish_login_action():
+        """网页代操作服务端那个活页面：刷新二维码，或按坐标点一下（确认 / 风控）。"""
+        data = request.get_json(silent=True) or {}
+        if not isinstance(data, dict):
+            raise ValueError("请求体必须是对象")
+        action = {key: data[key] for key in ("type", "x", "y") if key in data}
+        try:
+            result = app.extensions["login_flow"].submit_action(
+                str(data.get("session") or ""), session.get("login_owner", ""), action)
+        except LookupError:
+            abort(404)
+        return jsonify(result)
+
+    @app.post("/api/publish/login/cancel")
+    def publish_login_cancel():
+        """关掉登录弹窗就取消会话，立刻释放互斥锁，不必等满 5 分钟。"""
+        data = request.get_json(silent=True) or {}
+        if not isinstance(data, dict):
+            raise ValueError("请求体必须是对象")
+        try:
+            result = app.extensions["login_flow"].cancel(
+                str(data.get("session") or ""), session.get("login_owner", ""))
+        except LookupError:
+            abort(404)
+        return jsonify(result)
+
+    @app.get("/api/publish/login/view")
+    def publish_login_view():
+        """活页面 JPEG 走独立接口，避免把上百 KB 的 base64 塞进每 2s 的状态轮询。"""
+        try:
+            image = app.extensions["login_flow"].view(
+                request.args.get("session", ""), session.get("login_owner", ""))
+        except LookupError:
+            abort(404)
+        if image is None:
+            abort(404)
+        body, mime = image
+        response = Response(body, mimetype=mime)
+        response.headers["Cache-Control"] = "no-store"
+        return response
 
     @app.route("/api/tasks/<task_id>/publications", methods=["GET", "POST"])
     def publications(task_id):

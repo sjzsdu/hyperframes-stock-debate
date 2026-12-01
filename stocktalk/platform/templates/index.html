@@ -125,6 +125,11 @@
     <div class="sheet-body login-body">
       <p id="login-status" class="hint" role="status">正在准备二维码…</p>
       <img id="login-qrcode" class="login-qrcode" alt="登录二维码" hidden>
+      <div id="login-page-wrap" class="login-page-wrap" hidden>
+        <p class="hint">服务端浏览器当前画面 · 页面提示「确认登录」「二维码失效」或风控时，直接点画面即可操作</p>
+        <img id="login-page" class="login-page" alt="服务端浏览器当前画面">
+      </div>
+      <div class="login-page-actions"><button type="button" id="login-refresh" class="ghost" hidden>刷新二维码</button></div>
       <div id="login-code-box" class="login-code" hidden>
         <label>短信验证码<input id="login-code" type="text" inputmode="numeric" autocomplete="one-time-code" maxlength="32" placeholder="收到后填入"></label>
         <button type="button" id="login-code-submit" class="secondary">提交验证码</button>

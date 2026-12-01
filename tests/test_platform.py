@@ -733,6 +733,79 @@ def test_web_login_code_lands_in_sau_verify_code_file(tmp_path):
     assert client.get("/api/publish/login/status?session=missing", base_url=ORIGIN).status_code == 404
 
 
+def test_web_login_actions_and_cancel_release_the_gate(tmp_path):
+    """网页刷新二维码/点画面走指令文件；关弹窗取消会话要立刻放锁。"""
+    import time
+    local, sau, _ = login_app(tmp_path, 'echo \'{"event":"qrcode"}\'\nsleep 30\n')
+    client, headers = browser(local)
+    session_id = client.post("/api/publish/login", base_url=ORIGIN, headers=headers,
+                             json={"platform": "douyin"}).json["session_id"]
+    time.sleep(0.15)  # 让假桥脚本先跑起来；指令通道不依赖二维码事件
+
+    assert client.post("/api/publish/login/action", base_url=ORIGIN, headers=headers,
+                       json={"session": session_id, "type": "refresh"}).status_code == 200
+    assert json.loads((sau / "login_action.json").read_text(encoding="utf-8")) == {"type": "refresh"}
+
+    assert client.post("/api/publish/login/action", base_url=ORIGIN, headers=headers,
+                       json={"session": session_id, "type": "click", "x": 12.5, "y": 34}).status_code == 200
+    assert json.loads((sau / "login_action.json").read_text(encoding="utf-8")) == \
+        {"type": "click", "x": 12.5, "y": 34.0}
+
+    # 越界坐标与未知动作必须被拦在服务端，不能把网页输入直接喂给鼠标事件。
+    assert client.post("/api/publish/login/action", base_url=ORIGIN, headers=headers,
+                       json={"session": session_id, "type": "click", "x": 9999, "y": 0}).status_code == 400
+    assert client.post("/api/publish/login/action", base_url=ORIGIN, headers=headers,
+                       json={"session": session_id, "type": "exec"}).status_code == 400
+
+    cancelled = client.post("/api/publish/login/cancel", base_url=ORIGIN, headers=headers,
+                            json={"session": session_id})
+    assert cancelled.status_code == 200 and cancelled.json["state"] == "cancelled"
+    wait_state(client, session_id, "cancelled")
+    for _ in range(40):
+        again = client.post("/api/publish/login", base_url=ORIGIN, headers=headers,
+                            json={"platform": "douyin"})
+        if again.status_code == 202:
+            break
+        time.sleep(0.05)
+    assert again.status_code == 202
+
+
+def test_web_login_serves_live_page_frame(tmp_path):
+    """活页面截图走独立接口；轮询 JSON 只带版本号，不塞图片。"""
+    import time
+    script = ('echo \'{"event":"qrcode"}\'\n'
+              'echo \'{"event":"page_view","image_data_url":"data:image/jpeg;base64,/9j/4AAQ"}\'\n'
+              'sleep 30\n')
+    local, _, _ = login_app(tmp_path, script)
+    client, headers = browser(local)
+    session_id = client.post("/api/publish/login", base_url=ORIGIN, headers=headers,
+                             json={"platform": "douyin"}).json["session_id"]
+    state = {"view_version": 0}
+    for _ in range(40):
+        state = client.get(f"/api/publish/login/status?session={session_id}",
+                           base_url=ORIGIN).json
+        if state["view_version"]:
+            break
+        time.sleep(0.05)
+    assert state["view_version"] == 1 and "page_view" not in state
+
+    view = client.get(f"/api/publish/login/view?session={session_id}", base_url=ORIGIN)
+    assert view.status_code == 200 and view.mimetype == "image/jpeg"
+    assert view.data == b"\xff\xd8\xff\xe0\x00\x10"
+    assert client.get("/api/publish/login/view?session=missing", base_url=ORIGIN).status_code == 404
+
+
+def test_web_login_timeout_keeps_bridge_log_tail(tmp_path):
+    """watchdog 硬杀时也要把 SAU 日志带回来，不能只丢一句空泛的「超时」。"""
+    local, _, _ = login_app(tmp_path, 'echo "SAU: waiting for scan"\nsleep 5\n',
+                            publish_options={"login_timeout_seconds": 0.4})
+    client, headers = browser(local)
+    session_id = client.post("/api/publish/login", base_url=ORIGIN, headers=headers,
+                             json={"platform": "douyin"}).json["session_id"]
+    timed_out = wait_state(client, session_id, "timeout", attempts=40)
+    assert "SAU: waiting for scan" in timed_out["detail"]
+
+
 def test_account_is_shared_across_all_channels(app):
     """切换账号只需一次：状态、登录命令和预检都带同一个账号。"""
     seen = []

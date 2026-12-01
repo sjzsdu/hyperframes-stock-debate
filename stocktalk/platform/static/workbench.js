@@ -660,16 +660,41 @@
     // 扫码登录：起后台会话 → 弹窗展示二维码 → 2s 轮询；验证码与重试都在弹窗内。
     let loginSession = null;
     let loginTimer = null;
+    let loginViewVersion = -1;
     function stopLoginPolling() {
         if (loginTimer !== null) {
             window.clearInterval(loginTimer);
             loginTimer = null;
         }
     }
+    async function sendLoginAction(action, okText) {
+        if (!loginSession)
+            return;
+        try {
+            await api("/api/publish/login/action", { session: loginSession, ...action });
+            if (okText)
+                $("#login-status").textContent = okText;
+        }
+        catch (e) {
+            $("#login-status").textContent = message(e);
+        }
+    }
+    async function cancelLogin() {
+        // 关弹窗就释放服务端会话，否则互斥锁要空转到 5 分钟超时才还回来。
+        const sid = loginSession;
+        if (!sid)
+            return;
+        loginSession = null;
+        try {
+            await api("/api/publish/login/cancel", { session: sid });
+        }
+        catch { /* 取消是旁路 */ }
+    }
     function loginFailed(text) {
         $("#login-status").textContent = text;
         $("#login-retry").hidden = false;
         $("#login-code-box").hidden = true;
+        $("#login-refresh").hidden = true;
     }
     function openLoginDialog(label) {
         stopLoginPolling();
@@ -678,21 +703,37 @@
         $("#login-status").textContent = "正在准备二维码…";
         $("#login-qrcode").hidden = true;
         $("#login-qrcode").removeAttribute("src");
+        $("#login-page-wrap").hidden = true;
+        $("#login-page").removeAttribute("src");
+        $("#login-refresh").hidden = true;
+        loginViewVersion = -1;
         $("#login-code-box").hidden = true;
         $("#login-code").value = "";
         $("#login-retry").hidden = true;
         $("#login-dialog").showModal();
     }
     async function pollLogin() {
-        if (!loginSession)
+        const sid = loginSession;
+        if (!sid)
             return;
-        const s = await api("/api/publish/login/status?session=" + encodeURIComponent(loginSession));
+        const s = await api("/api/publish/login/status?session=" + encodeURIComponent(sid));
+        if (loginSession !== sid)
+            return; // 用户已关闭/切换会话，丢掉过期响应
         const label = channels.find(c => c.id === s.platform)?.label || s.platform || "平台";
         $("#login-title").textContent = `${label} · 扫码登录`;
         $("#login-status").textContent = s.detail || "正在等待登录…";
         if (s.qrcode) {
             $("#login-qrcode").src = s.qrcode;
             $("#login-qrcode").hidden = false;
+        }
+        // 活页面画面：服务端截图版本变化才换 src，页面静止时不重复拉图。
+        const version = typeof s.view_version === "number" ? s.view_version : 0;
+        if (s.qrcode || version > 0)
+            $("#login-refresh").hidden = false;
+        if (version > 0 && version !== loginViewVersion) {
+            loginViewVersion = version;
+            $("#login-page").src = `/api/publish/login/view?session=${encodeURIComponent(sid)}&v=${version}`;
+            $("#login-page-wrap").hidden = false;
         }
         if (s.state === "awaiting_code") {
             $("#login-code-box").hidden = false;
@@ -703,13 +744,15 @@
         }
         if (s.state === "success") {
             stopLoginPolling();
+            loginSession = null;
             $("#login-dialog").close();
             wizardChannel = null;
             notice(`${label} 登录成功，正在复核状态…`);
             await checkChannels();
         }
-        else if (s.state === "failed" || s.state === "timeout") {
+        else if (s.state === "failed" || s.state === "timeout" || s.state === "cancelled") {
             stopLoginPolling();
+            loginSession = null;
             loginFailed(s.detail || (s.state === "timeout" ? "登录超时，请重试" : "登录未成功，请重试"));
         }
     }
@@ -760,9 +803,29 @@
             $("#login-status").textContent = message(e);
         }
     };
-    $("#login-retry").onclick = () => { $("#login-dialog").close(); startLogin().catch(e => notice(message(e))); };
+    $("#login-retry").onclick = async () => {
+        await cancelLogin();
+        $("#login-dialog").close();
+        await startLogin().catch(e => notice(message(e)));
+    };
+    // 刷新二维码：抖音二维码有有效期，网页不能只显示一张会过期的静态图。
+    $("#login-refresh").onclick = () => {
+        void sendLoginAction({ type: "refresh" }, "已请求刷新二维码，稍等页面更新…");
+    };
+    // 点画面 = 在服务端那个活页面上点同一位置（确认登录 / 风控 / 失效提示都能点）。
+    $("#login-page").onclick = (event) => {
+        const img = $("#login-page");
+        const rect = img.getBoundingClientRect();
+        if (!rect.width || !rect.height || !img.naturalWidth || !img.naturalHeight)
+            return;
+        const x = Math.round(((event.clientX - rect.left) / rect.width) * img.naturalWidth);
+        const y = Math.round(((event.clientY - rect.top) / rect.height) * img.naturalHeight);
+        if (x < 0 || y < 0)
+            return;
+        void sendLoginAction({ type: "click", x, y }, `已在页面上点击（${x}, ${y}），等待页面响应…`);
+    };
     $("#login-close").onclick = () => $("#login-dialog").close();
-    $("#login-dialog").addEventListener("close", () => { stopLoginPolling(); loginSession = null; });
+    $("#login-dialog").addEventListener("close", () => { stopLoginPolling(); void cancelLogin(); });
     $("#wizard-recheck").onclick = () => checkChannels().catch(e => notice(message(e)));
     function updateStats(tasks) {
         const count = (states) => tasks.filter(t => states.includes(t.status)).length;

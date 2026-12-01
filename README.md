@@ -621,7 +621,7 @@ tangulunjin --daemon-status && tangulunjin --daemon-install
 
 - 镜像 `sjzsdu/stock-video-sau:latest`（linux/amd64），仅在 push tag 时构建并同时推 `latest` 与同名版本 tag（push main 只跑 CI 检查）；源码只从校验过的 `e9cddcc` git 快照导出。
 - 镜像只自包含 `/opt/sau`（SAU 源码 + `.venv`（含 `bin/sau`）+ `.browsers`）；deploy 用 `docker run --rm -v <dir>:/export --entrypoint sh sjzsdu/stock-video-sau:latest -c 'cp -a /opt/sau/. /export/'` 导出后挂进主容器。系统库/字体由主镜像提供，对照清单见 `runtime/BROWSER_LIBS.md`。
-- 网页扫码登录是异步会话，deploy 侧按以下契约对接：`POST /api/publish/login` 立即返回 `{session_id}`；`GET /api/publish/login/status?session=<id>` 返回 `{state,qrcode,detail,platform,account}`（`state` = `pending|qrcode|success|awaiting_code|failed|timeout`，`qrcode` 是 `data:image/png;base64,...`）；`POST /api/publish/login/code` 收 `{session,code}` 写入 `<sau_dir>/verify_code.txt`。同一时刻只允许一个会话，冲突返回 409 `{"error":{"code":"CONFLICT",...}}`。
+- 网页扫码登录是异步会话，deploy 侧按以下契约对接：`POST /api/publish/login` 立即返回 `{session_id}`；`GET /api/publish/login/status?session=<id>` 返回 `{state,qrcode,detail,platform,account,view_version}`（`state` = `pending|qrcode|awaiting_code|success|failed|timeout|cancelled`，`qrcode` 是 `data:image/png;base64,...`，`view_version` 每次活页面截图变化 +1）；`GET /api/publish/login/view?session=<id>` 返回当前活页面 JPEG（与 `view_version` 对应，`Cache-Control: no-store`）；`POST /api/publish/login/code` 收 `{session,code}` 写入 `<sau_dir>/verify_code.txt`；`POST /api/publish/login/action` 收 `{session,type,x?,y?}`（`type` = `refresh|click`，坐标写进 `<sau_dir>/login_action.json`，由桥脚本消费）；`POST /api/publish/login/cancel` 收 `{session}` 立即终止会话并放锁。同一时刻只允许一个会话，冲突返回 409 `{"error":{"code":"CONFLICT",...}}`。
 - B站是唯一不走浏览器回调的平台：登录桥用 PTY 驱动 `biliup`，自动在 TUI 菜单里选「扫码登录」，二维码来自 `<sau_dir>/qrcode.png`（不是 `cookies/` 下的 `*_login_qrcode_*.png`）；事件协议与其它平台完全一致，成功后由 `biliup` 把 cookie 写到 `<sau_dir>/cookies/bilibili_<account>.json`。
 - 仍读 `publish.sau_dir` / `sau_executable` / `account` / `headless`；可选 `publish.login_timeout_seconds` 覆盖默认 300s。cookie json 留在服务端 cookies 目录，不回传网页。
 
@@ -643,8 +643,12 @@ cd ../..
 
 登录时会自动弹出浏览器窗口（login 永远有头，即使配置里 headless: true），
 在**弹出的浏览器里**扫码并在手机上点「确认登录」即可，等待窗口为 5 分钟。
-注意：不要只扫保存的二维码 PNG 截图——抖音截图二维码常因风控校验不生效；
-若手机点了确认但终端仍报超时，直接重跑一次登录命令。
+手机点了确认仍超时，多半是触发了风控验证，直接重跑一次登录命令。
+
+网页登录（工作台「发布渠道 → 开始登录」）同样全程不用终端：网页除了显示
+二维码，还会回传服务端浏览器的**实时画面**——页面提示「确认登录」「二维码
+失效」或风控滑块时，直接点画面就能代操作；二维码过期点「刷新二维码」；短信
+验证码在弹窗里填入。关闭弹窗会立即取消会话并释放互斥锁，不必等满 5 分钟。
 
 **配置**（`stocktalk/config/default.yaml`）：
 

@@ -10,6 +10,7 @@ import sys
 import textwrap
 import threading
 import time
+import types
 
 ROOT = Path(__file__).resolve().parents[1]
 BRIDGE = ROOT / 'runtime' / 'sau_login_bridge.py'
@@ -134,6 +135,128 @@ def test_bilibili_login_failure_reports_actionable_detail(tmp_path):
     assert code == 1 and rows[-1]['event'] == 'failed'
     assert '网页暂不支持' not in rows[-1]['detail']
     assert 'biliup code=1' in rows[-1]['detail']
+
+
+def test_login_budget_finishes_before_the_watchdog():
+    """桥脚本必须比服务端 300s watchdog 早收尾，否则带诊断的 timeout 发不出来。"""
+    module = load_bridge()
+    checks = module._login_max_checks(300)
+    assert 1 <= checks < 100                       # 原实现 100×3s=300s，永远被硬杀
+    assert checks * 3 + 12 + 25 <= 300             # 抓码预留 12s、守卫 25s 都要留够
+    assert module._login_max_checks(0.4) == 1      # 极小预算也不能退化成 0 轮
+    assert module._login_max_checks(30) >= 1
+
+
+def test_action_file_is_consumed_once(tmp_path):
+    module = load_bridge()
+    module._ACTION_FILE = tmp_path / 'login_action.json'
+    module._ACTION_FILE.write_text('{"type":"click","x":10,"y":20}', encoding='utf-8')
+    assert module._read_action() == {'type': 'click', 'x': 10, 'y': 20}
+    assert module._read_action() == {}            # 读过即删，不能重复点
+    module._ACTION_FILE.write_text('not json', encoding='utf-8')
+    assert module._read_action() == {}
+
+
+def test_action_coords_reject_out_of_range_and_non_numeric():
+    module = load_bridge()
+    assert module._action_coords({'x': 10, 'y': 20}) == (10.0, 20.0)
+    assert module._action_coords({'x': -1, 'y': 0}) is None
+    assert module._action_coords({'x': 5000, 'y': 0}) is None
+    assert module._action_coords({'x': 'a', 'y': 0}) is None
+    assert module._action_coords({}) is None
+
+
+def _install_fake_douyin(*, save, completed, build):
+    """把 uploader.douyin_uploader.main 换成假模块，避免测试真的开浏览器。"""
+    names = ('uploader', 'uploader.douyin_uploader', 'uploader.douyin_uploader.main')
+    saved = {name: sys.modules.get(name) for name in names}
+    pkg = types.ModuleType('uploader'); pkg.__path__ = []
+    sub = types.ModuleType('uploader.douyin_uploader'); sub.__path__ = []
+    main = types.ModuleType('uploader.douyin_uploader.main')
+    main._save_douyin_qrcode = save
+    main._is_douyin_login_completed = completed
+    main._build_login_result = build
+    sub.main = main
+    pkg.douyin_uploader = sub
+    sys.modules.update({'uploader': pkg, 'uploader.douyin_uploader': sub,
+                        'uploader.douyin_uploader.main': main})
+    return saved, names
+
+
+def test_douyin_wait_drives_page_actions_and_streams_page_view(tmp_path):
+    """网页发刷新/点击指令时，等待循环要真的执行，并把活页面画面回传。"""
+    module = load_bridge()
+    module.EVENT_STREAM = io.StringIO()
+    module.VIEW_MIN_INTERVAL = 0.0
+    module._VIEW_HASH, module._VIEW_AT = '', 0.0
+    module._ACTION_FILE = tmp_path / 'login_action.json'
+    module._ACTION_FILE.write_text('{"type":"refresh"}', encoding='utf-8')
+
+    calls: list[tuple] = []
+
+    class FakeLocator:
+        @property
+        def first(self):
+            return self
+
+        def locator(self, selector):
+            return self
+
+        async def count(self):
+            return 0
+
+        async def is_visible(self):
+            return False
+
+    class FakeMouse:
+        async def click(self, x, y):
+            calls.append(('click', round(x, 1), round(y, 1)))
+
+    class FakePage:
+        url = 'https://creator.douyin.com/'
+        mouse = FakeMouse()
+
+        def get_by_text(self, text, exact=False):
+            return FakeLocator()
+
+        def locator(self, selector):
+            return FakeLocator()
+
+        async def screenshot(self, **kwargs):
+            return b'\xff\xd8\xff\xe0' + b'0' * 40     # JPEG 头，够走 base64
+
+    async def fake_save(page, account_file, previous=None, qrcode_callback=None):
+        calls.append(('refresh',))
+        return {'image_path': '', 'image_data_url': ''}
+
+    async def fake_completed(page):
+        return False
+
+    def fake_build(success, status, message, account_file, qrcode=None, current_url=''):
+        return {'success': success, 'status': status, 'message': message,
+                'account_file': str(account_file), 'qrcode': qrcode, 'current_url': current_url}
+
+    saved, names = _install_fake_douyin(save=fake_save,
+                                        completed=fake_completed, build=fake_build)
+    try:
+        result = asyncio.run(module._wait_douyin_with_code(
+            FakePage(), str(tmp_path / 'c.json'), {'image_path': ''},
+            poll_interval=1, max_checks=2))
+    finally:
+        for name in names:
+            if saved[name] is None:
+                sys.modules.pop(name, None)
+            else:
+                sys.modules[name] = saved[name]
+
+    rows = _events(module.EVENT_STREAM)
+    assert ('refresh',) in calls
+    assert any(r['event'] == 'status' and '刷新' in r['detail'] for r in rows)
+    views = [r for r in rows if r['event'] == 'page_view']
+    assert views and views[0]['image_data_url'].startswith('data:image/jpeg;base64,')
+    # timeout 由 _login 统一 emit；这里直接调等待循环，所以看返回值里的诊断。
+    assert result['status'] == 'timeout' and '刷新二维码 1 次' in result['message']
+    assert '最后页面' in result['message']
 
 
 def test_bilibili_menu_timeout_gives_local_command(tmp_path):
