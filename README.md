@@ -16,7 +16,7 @@ uv pip install --python .venv/bin/python -e '.[web,dev]'
 
 ### 容器部署
 
-生产镜像 `sjzsdu/stock-video`（linux/amd64）由 GitHub Actions 在推送 `main` 或版本 tag 时构建推送；部署机无需 `docker login`，直接 `docker compose pull`。容器内 nginx 对外监听 8765，应用固定 `127.0.0.1:8766`——Host/Origin 归一与 CSRF 校验依赖这一层，不要改。
+生产镜像 `sjzsdu/stock-video`（linux/amd64）由 GitHub Actions 仅在推送版本 tag 时构建推送（同时更新 `latest`）；推送 `main` 只跑 CI 检查，不构建镜像。部署机无需 `docker login`，直接 `docker compose pull`。容器内 nginx 对外监听 8765，应用固定 `127.0.0.1:8766`——Host/Origin 归一与 CSRF 校验依赖这一层，不要改。
 
 | 配置项 | 要求 | 说明 |
 |---|---|---|
@@ -42,7 +42,7 @@ SAU 已从主仓移出。按 [外置发布工具说明](third_party/README.md) �
 
 任务列表接口 `GET /api/tasks` 接受 `type_id`、`stock`、`status`、`since`、`until` 筛选，以及 `limit`（默认 50，限制为 1–100）和 `offset`（默认 0，负数按 0）分页；未知参数（包括 `type`）返回 400 / `INVALID_INPUT`。OneAPI 使用 `dialogue.timeout_seconds` 作为请求总时限（默认 300 秒），显式调用超时覆盖该默认值；必须是有限正数（拒绝布尔值），不再截断到 60 秒，仍保持超时后不自动重播。
 
-开发校验：`npm ci && npm run typecheck && npm run build`（TypeScript strict，提交生成的静态 JS，运行时无需 Node 构建链）；`.venv/bin/python -m pytest -q`；安装 dev 依赖后 `.venv/bin/python -m mypy` 检查新增应用边界。原项目未配置 lint/typecheck 或 CI，本次加入 TypeScript 与 Python 边界类型检查。已有 Python 核心仍以全量回归保护。
+开发校验：`npm ci && npm run typecheck && npm run build`（TypeScript strict，提交生成的静态 JS，运行时无需 Node 构建链）；`.venv/bin/python -m pytest -q`；安装 dev 依赖后 `.venv/bin/python -m mypy` 检查新增应用边界。推送 `main` 时 CI 会跑同一组检查（pytest、mypy、TypeScript typecheck/build），已有 Python 核心仍以全量回归保护。
 
 服务以环回地址和同源会话/CSRF 保护写入，不提供远程访问。数据位于单机 SQLite/WAL 和隔离的产物目录。Ctrl-C/SIGTERM 停止领取并等待当前工作收尾；强制退出后中断任务不会自动重播。出现 `RECOVERY_REQUIRED` 时，确认旧渲染/上传子进程全部退出后才用 `--ack-recovery` 重启；发布结果未知需先核对远端，不能补发。备份前停服务，复制完整数据根；回退到旧版本前保留备份及导出的媒体、sidecar/报告。账号锁位于用户私有状态目录，对 CLI/守护/Web 发布共同生效。 默认路径为 `$HOME/.local/state/stocktalk/account-locks`；支持 `XDG_STATE_HOME`，优先使用 `STOCKTALK_STATE_DIR`（锁位于其 `account-locks/`）。HOME 只读时将 `STOCKTALK_STATE_DIR` 指向可写的私有绝对路径，所有发布进程须使用相同目录，避免分裂账号锁。不要在服务运行时编辑数据库或移动产物。
 
@@ -617,7 +617,7 @@ tangulunjin --daemon-status && tangulunjin --daemon-install
 
 ### 容器部署：外置 SAU 运行时镜像
 
-- 镜像 `sjzsdu/stock-video-sau:latest`（linux/amd64），push main 更新 latest、push tag 同时推同名版本 tag；源码只从校验过的 `e9cddcc` git 快照导出。
+- 镜像 `sjzsdu/stock-video-sau:latest`（linux/amd64），仅在 push tag 时构建并同时推 `latest` 与同名版本 tag（push main 只跑 CI 检查）；源码只从校验过的 `e9cddcc` git 快照导出。
 - 镜像只自包含 `/opt/sau`（SAU 源码 + `.venv`（含 `bin/sau`）+ `.browsers`）；deploy 用 `docker run --rm -v <dir>:/export --entrypoint sh sjzsdu/stock-video-sau:latest -c 'cp -a /opt/sau/. /export/'` 导出后挂进主容器。系统库/字体由主镜像提供，对照清单见 `runtime/BROWSER_LIBS.md`。
 - 网页扫码登录是异步会话，deploy 侧按以下契约对接：`POST /api/publish/login` 立即返回 `{session_id}`；`GET /api/publish/login/status?session=<id>` 返回 `{state,qrcode,detail,platform,account}`（`state` = `pending|qrcode|success|awaiting_code|failed|timeout`，`qrcode` 是 `data:image/png;base64,...`）；`POST /api/publish/login/code` 收 `{session,code}` 写入 `<sau_dir>/verify_code.txt`。同一时刻只允许一个会话，冲突返回 409 `{"error":{"code":"CONFLICT",...}}`。
 - 仍读 `publish.sau_dir` / `sau_executable` / `account` / `headless`；可选 `publish.login_timeout_seconds` 覆盖默认 300s。cookie json 留在服务端 cookies 目录，不回传网页。

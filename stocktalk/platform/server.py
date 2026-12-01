@@ -13,6 +13,7 @@ import re
 import secrets
 import sys
 import threading
+from typing import Any
 from uuid import uuid4
 
 from flask import Flask, abort, jsonify, render_template, request, send_file, session
@@ -84,7 +85,7 @@ ARC_LABELS = {"auto": "自动（按数据挑）", "mainline": "六层主线", "c
               "customer": "客户视角", "annual": "年报逐条", "peers": "同行对比",
               "deep_dive": "深度拆解"}
 
-PARAM_SPECS = {
+PARAM_SPECS: dict[str, dict[str, Any]] = {
     "arc": {"label": "叙事骨架", "kind": "select", "group": "script",
             "help": "决定剧本的推进方式。自动会按本期数据挑最合适的骨架；选项随视频类型变化，对辩与独白的骨架不通用。"},
     "duration_minutes": {"label": "目标时长（分钟）", "kind": "number", "group": "script",

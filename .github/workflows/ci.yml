@@ -1,0 +1,56 @@
+name: CI
+
+# 推送 main 只跑检查，不构建/推送镜像；镜像由版本 tag 的 workflow 负责。
+on:
+  push:
+    branches:
+      - main
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  checks:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+
+      - name: Set up uv
+        uses: astral-sh/setup-uv@v5
+        with:
+          enable-cache: true
+
+      - name: Install Python dependencies
+        run: uv sync --frozen --extra web --extra dev
+
+      # DemoPipeline 平台测试会用 ffmpeg/ffprobe 生成并校验固定验收媒体。
+      - name: Install ffmpeg for tests
+        run: sudo apt-get update && sudo apt-get install -y ffmpeg
+
+      - name: Python tests
+        run: uv run pytest -q
+
+      - name: Python type checks
+        run: uv run mypy
+
+      - name: Set up Node
+        uses: actions/setup-node@v4
+        with:
+          node-version: '20'
+          cache: npm
+
+      - name: Frontend typecheck and build
+        run: |
+          npm ci
+          npm run typecheck
+          npm run build

@@ -2,18 +2,12 @@ name: Build stock-video SAU runtime image
 
 # 外置 SAU 运行时镜像。源码只从已校验的 git 基线快照导出，工作树里的
 # third_party/social-auto-upload 残留不是构建输入（见 ADR-004）。
+# 只在推送版本 tag 时构建（latest + 同名版本 tag）；
+# main 推送只跑 ci.yml 的检查，不构建镜像。
 on:
   push:
-    branches:
-      - main
     tags:
       - '**'
-  workflow_dispatch:
-    inputs:
-      extra_tag:
-        description: '可选的附加镜像 tag（默认只更新 latest）'
-        required: false
-        default: ''
 
 permissions:
   contents: read
@@ -65,16 +59,8 @@ jobs:
       - name: Compute image tags
         id: tags
         shell: bash
-        env:
-          EXTRA_TAG: ${{ github.event.inputs.extra_tag }}
         run: |
-          tags="sjzsdu/stock-video-sau:latest"
-          if [[ "${GITHUB_REF}" == refs/tags/* ]]; then
-            tags="${tags},sjzsdu/stock-video-sau:${GITHUB_REF_NAME}"
-          elif [[ -n "${EXTRA_TAG}" ]]; then
-            tags="${tags},sjzsdu/stock-video-sau:${EXTRA_TAG}"
-          fi
-          echo "tags=${tags}" >> "$GITHUB_OUTPUT"
+          echo "tags=sjzsdu/stock-video-sau:latest,sjzsdu/stock-video-sau:${GITHUB_REF_NAME}" >> "$GITHUB_OUTPUT"
 
       - name: Build and push SAU runtime (linux/amd64)
         uses: docker/build-push-action@v6
