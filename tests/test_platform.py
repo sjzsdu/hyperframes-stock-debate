@@ -144,7 +144,7 @@ def test_topic_pool_reads_tongstock_without_faking_empty_data(tmp_path, monkeypa
         def ledger(self):
             return {"603773": {"published": True, "runs": 2}}
 
-        def topics(self, top=10):
+        def topics(self, top=10, *, refresh=False):
             return [SimpleNamespace(rank=1, code="603773", name="沃格光电", mentions=28, hot_score=654,
                                     headlines=({"title": "2连板沃格光电：拟定增募资不超15亿元",
                                                 "summary": "财联社11月30日电，公司拟向特定对象发行A股股票…",
@@ -194,7 +194,8 @@ def test_topic_pool_reads_tongstock_without_faking_empty_data(tmp_path, monkeypa
     assert watchlist.json["group"] == "谈股论金" and watchlist.json["total"] == 2
     assert [item["auto_added"] for item in watchlist.json["items"]] == [True, False]
 
-    def fail(self, top=10):
+    def fail(self, top=10, *, refresh=False):
+        assert refresh is True
         raise TopicError("tongstock topic 超时（120s），今日榜单取不到。")
 
     monkeypatch.setattr(FakePicker, "topics", fail)
@@ -217,7 +218,7 @@ def test_topic_pool_reads_tongstock_without_faking_empty_data(tmp_path, monkeypa
 
 def test_topic_pool_limit_is_part_of_the_cache_key(tmp_path, monkeypatch):
     """改条数就是换一份榜单：limit 必须进缓存键，否则 10→20 会拿到 10 条的旧结果。"""
-    seen: list[int] = []
+    seen: list[tuple[int, bool]] = []
 
     class FakePicker:
         def __init__(self, config):
@@ -226,8 +227,8 @@ def test_topic_pool_limit_is_part_of_the_cache_key(tmp_path, monkeypatch):
         def ledger(self):
             return {}
 
-        def topics(self, top=10):
-            seen.append(top)
+        def topics(self, top=10, *, refresh=False):
+            seen.append((top, refresh))
             return [SimpleNamespace(rank=i, code=f"{i:06d}", name=f"股票{i}", mentions=i,
                                     hot_score=float(i), headlines=())
                     for i in range(1, top + 1)]
@@ -255,7 +256,10 @@ def test_topic_pool_limit_is_part_of_the_cache_key(tmp_path, monkeypatch):
     assert len(wide["items"]) == 20 and wide["limit"] == 20
     # 同参数第二次命中缓存，不会重复拉起 CLI
     assert client.get("/api/topics?limit=20", base_url=ORIGIN).json["items"][0]["code"] == "000001"
-    assert seen == [10, 20]
+    assert seen == [(10, False), (20, False)]
+    forced = client.get("/api/topics?limit=20&force=1", base_url=ORIGIN)
+    assert forced.status_code == 200
+    assert seen[-1] == (20, True)
     # 非法条数是 400，不能变成 500，也不能悄悄吞掉
     for bad_limit in ("abc", "0", "999"):
         bad = client.get(f"/api/topics?limit={bad_limit}", base_url=ORIGIN)

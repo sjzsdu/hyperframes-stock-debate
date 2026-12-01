@@ -104,14 +104,35 @@ volumes:
    且带 `status='insufficient_data'`，说明容器内 tongstock 库缺数据或关联（**不是「今天没新闻」**）。
    空卷首次初始化必须按顺序执行（缺名录时 reindex 会报「实体识别器未初始化」，
    单跑 `topic --refresh` 救不回来，2026-12-01 实测）：
-   `docker compose exec stock-video tongstock stockinfo sync --force`  # 灌股票名录，逐只拉行情，全市场约 1-2 小时
-   `docker compose exec stock-video tongstock news fetch --global`     # 抓全局快讯入库
-   `docker compose exec stock-video tongstock news reindex`            # 重建新闻-股票关联
+   `docker compose exec --user 10001:10001 -e HOME=/data stock-video tongstock stockinfo sync --force`  # 灌股票名录，逐只拉行情，全市场约 1-2 小时
+   `docker compose exec --user 10001:10001 -e HOME=/data stock-video tongstock news fetch --global`     # 抓全局快讯入库
+   `docker compose exec --user 10001:10001 -e HOME=/data stock-video tongstock news reindex`            # 重建新闻-股票关联
    然后重试 `/api/topics`；自选分组同样首次为空，需从宿主库导出 `watchlist` 表导入
    `/data/.tongstock/cache/tongstock.db`。不想等初始化就按第三步只读挂载宿主库并配
    `topics.consistency: cache_only`。另注意：用 root `docker exec` 跑过 tongstock 会让
    `/data/.tongstock` 变 root 属主，应用写不了 SQLite 的 WAL、同样报 insufficient_data
    ——入口脚本已修目录层属主，库文件属主异常时手动 `chown -R 10001:10001 /data/.tongstock`。
+
+   **已有正常宿主库时，可导出仅含公开选题数据的独立缓存，避免复制整个行情库和私人自选/持仓：**
+
+   ```bash
+   # 在能返回当日非空榜单的宿主上执行；目标目录必须不存在。
+   python3 scripts/export_topic_cache.py --destination ./topic-cache-seed
+   # 将整个目录传到部署机。首次空库部署可挂载到 /data/.tongstock；必须可写，
+   # tongstock 初次运行还需建表/执行迁移。只读缓存模式也不等于 SQLite 从不写入。
+   # compose volumes: - /srv/stock-topic-cache:/data/.tongstock
+   # 让目录和库文件归应用 uid/gid（默认 10001:10001），然后重建容器。
+   docker compose exec --user 10001:10001 -e HOME=/data stock-video \
+     tongstock topic --json -n 10 --consistency cache_only
+   ```
+
+   导出读取 SQLite 一致性事务，包含已提交 WAL 数据；只带 `stockinfo`、`news_items`、
+   `news_stock_ref` 三张公开数据表，不带账户、持仓、自选或同步水位。不会覆盖已有目录。
+   不要把种子直接覆盖到有账户数据的线上库；已有部署优先在原库按上面的初始化顺序修复，
+   或备份后由部署负责人迁移公开表。种子只代表导出时的数据；上线必须核对当天榜单，
+   并恢复容器联网同步（默认 `require_fresh`），不能把历史种子当成永久更新源。
+   Web 的「刷新」现在同时绕过 Web 缓存并向 tongstock 下发 `--refresh`；
+   显式配置 `cache_only` 时仍不联网。刷新不能替代名录初始化和关联重建。
 
 ## 已知缺口与红线（必须写进交付报告）
 

@@ -588,7 +588,7 @@ def create_app(config=None, *, root=Path(".platform"), origin="http://127.0.0.1:
         def load():
             used = picker.ledger() or {}
             items = []
-            for topic in picker.topics(top=limit):
+            for topic in picker.topics(top=limit, refresh=request.args.get("force") == "1"):
                 raw = used.get(topic.code) if isinstance(used, dict) else None
                 record = raw if isinstance(raw, dict) else {}
                 items.append({"rank": topic.rank, "code": topic.code, "name": topic.name,
