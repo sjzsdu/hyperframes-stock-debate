@@ -5,9 +5,11 @@
   <a class="brand" href="{{ '/desktop' if desktop else '/' }}">谈股论金 <span>STUDIO</span></a>
   <nav class="view-tabs" role="tablist" aria-label="工作区">
     <button type="button" class="view-tab active" data-view="tasks" role="tab" aria-selected="true">任务</button>
+    <button type="button" class="view-tab" data-view="topics" role="tab" aria-selected="false">选题池</button>
+    <button type="button" class="view-tab" data-view="watchlist" role="tab" aria-selected="false">自选股</button>
     <button type="button" class="view-tab" data-view="channels" role="tab" aria-selected="false">发布渠道 <span class="tab-count" id="channel-count" hidden></span></button>
   </nav>
-  <div class="topbar-actions"><label class="global-account">统一账号 <select id="global-account" aria-label="所有渠道统一账号"><option value="">读取中…</option></select></label><button type="button" class="nav-create js-open-create" id="open-create">＋ 新建视频</button><span class="connection" id="connection">本机共享工作台</span></div>
+  <div class="topbar-actions"><label class="global-account">运营账号 <select id="global-account" aria-label="当前运营账号"><option value="">读取中…</option></select></label><button type="button" class="ghost" id="add-account">＋ 新增账号</button><button type="button" class="nav-create js-open-create" id="open-create">＋ 新建视频</button><span class="connection" id="connection">本机共享工作台</span></div>
 </header>
 <main>
   <div class="intro"><div><p class="eyebrow" id="view-eyebrow">任务工作台</p><h1 id="view-title">先看结果，再决定下一步</h1><p class="muted" id="view-subtitle">{{ '桌面可生成与审阅，发布仍请用 Web。' if desktop else '失败的任务直接给出处置动作；成功任务在这里审阅与发布。' }}</p></div><span class="badge" id="view-badge">{{ '桌面 · 可生成' if desktop else '本机执行' }}</span></div>
@@ -30,7 +32,34 @@
     </div>
   </section>
 
+  <section class="view" data-view="topics" id="view-topics" hidden>
+    <div class="topic-grid">
+      <div class="board topic-board">
+        <div class="board-head"><div><h2>tongstock 热门榜</h2><p class="hint" id="topics-summary">当日资讯聚合 · 按热度排序</p></div>
+          <div class="board-tools"><label class="inline-select">显示 <select id="topic-limit" aria-label="热门榜条数"><option value="10">10</option><option value="20">20</option><option value="30">30</option><option value="50">50</option></select> 条</label><button type="button" class="ghost" id="refresh-topics">刷新榜单</button></div>
+        </div>
+        <div id="topic-list" aria-live="polite"><p class="placeholder">切到本页后读取热门榜…</p></div>
+      </div>
+      <div class="board topic-board">
+        <div class="board-head"><div><h2 id="news-title">选中个股的资讯记录</h2><p class="hint" id="news-summary">点左侧任一只个股，查看它当日被哪些新闻提到</p></div><button type="button" class="ghost" id="news-add" hidden>加入制作</button></div>
+        <div id="news-list" aria-live="polite"><p class="placeholder">点左侧任一只个股，查看它当日被哪些新闻提到。</p></div>
+      </div>
+    </div>
+    <p class="hint topic-footnote">点「加入制作」只会预填视频表单，确认类型与参数后才入队；一次只排一条，不会批量提交。</p>
+  </section>
+
+  <section class="view" data-view="watchlist" id="view-watchlist" hidden>
+    <div class="board topic-board">
+      <div class="board-head"><div><h2>最新自选</h2><p class="hint" id="watchlist-summary">tongstock 自选分组 · 按加入时间倒序</p></div>
+        <div class="board-tools"><label class="inline-check"><input type="checkbox" id="show-auto"> 显示自动加入</label><button type="button" class="ghost" id="refresh-watchlist">刷新自选</button></div>
+      </div>
+      <div id="watchlist-list" aria-live="polite"><p class="placeholder">切到本页后读取自选…</p></div>
+    </div>
+    <p class="hint topic-footnote">默认隐藏制作视频后自动回写的条目，勾选开关可查看历史；点「加入制作」只预填表单，不会批量入队。</p>
+  </section>
+
   <section class="view" data-view="channels" id="view-channels" hidden>
+    <div class="channels account-panel"><div class="section-title"><div><h2>运营账号</h2><p class="hint" id="account-summary">正在读取账号列表…</p></div><button type="button" class="ghost" id="add-account-board">＋ 新增账号</button></div><div class="account-grid" id="account-list" aria-live="polite"><p class="placeholder">正在读取账号列表…</p></div><p class="hint">每个账号的登录态彼此独立；顶部切换账号后，渠道状态与发布账号会一起切换。</p></div>
     <div class="channels"><div class="section-title"><div><h2>发布渠道</h2><p class="hint" id="channels-summary">正在读取渠道状态…</p></div><button id="check-channels" class="ghost">检查登录状态</button></div><div id="channel-list" aria-live="polite"><p class="placeholder">正在读取渠道状态…</p></div><p class="hint channel-footnote">登录必须在有浏览器与微信的发布主机完成；网页只负责查看状态与触发复核，无法代你扫码。</p></div>
   </section>
 </main>
@@ -75,6 +104,15 @@
     <div class="sheet-body guide-list"><ol><li><b>数据是真源</b><p>公司数据缺失会直接中止，不会用推测补数。</p></li><li><b>参数只影响本条</b><p>每条任务冻结自己的配置，不会污染其他视频。</p></li><li><b>发布是独立步骤</b><p>成片生成并审阅后，才能选择平台与账号发布。</p></li></ol><p class="hint">对话由 oneapi 提供；语音与封面沿用服务主机配置。</p></div>
     <div class="sheet-foot"><span class="spacer"></span><button type="button" id="guide-ok">知道了</button></div>
   </div>
+</dialog>
+
+<!-- 新增运营账号 -->
+<dialog id="account-dialog" class="sheet">
+  <form id="account-form" class="sheet-form">
+    <div class="sheet-head"><div><p class="eyebrow">多账号运营</p><h2>新增运营账号</h2></div><button type="button" class="icon-close" id="cancel-account" aria-label="关闭">×</button></div>
+    <div class="sheet-body"><label>账号名<input id="account-name" type="text" maxlength="64" pattern="[A-Za-z0-9_-]{1,64}" placeholder="例如 branch_a" autocomplete="off" required></label><p class="hint">只含字母、数字、下划线和连字符。新增后需在该账号下逐平台登录；删除账号不会删除 cookie 与发布记录。</p></div>
+    <div class="sheet-foot"><span class="spacer"></span><button type="button" class="secondary" id="close-account">取消</button><button type="submit" id="save-account">新增账号</button></div>
+  </form>
 </dialog>
 
 <!-- 渠道就绪向导 -->

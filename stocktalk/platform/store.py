@@ -31,10 +31,13 @@ class Store:
         self.root.chmod(0o700)
         self.path = self.root / "tasks.sqlite3"
         with self.connection() as db:
-            if db.execute("PRAGMA user_version").fetchone()[0] not in (0, 1):
+            if db.execute("PRAGMA user_version").fetchone()[0] not in (0, 1, 2):
                 raise Conflict("数据库版本不兼容；请先备份并使用匹配版本启动")
             db.executescript('''
             PRAGMA journal_mode=WAL;
+            CREATE TABLE IF NOT EXISTS account (
+              name TEXT PRIMARY KEY,
+              created_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ','now')));
             CREATE TABLE IF NOT EXISTS task (
               id TEXT PRIMARY KEY, idem TEXT UNIQUE NOT NULL, fingerprint TEXT NOT NULL,
               stock TEXT NOT NULL, type_id TEXT NOT NULL, model TEXT NOT NULL,
@@ -52,7 +55,7 @@ class Store:
               report TEXT, created_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ','now')));
             CREATE UNIQUE INDEX IF NOT EXISTS pub_active ON publication(task_id,platform,account)
               WHERE status IN ('pending','submitting','succeeded','outcome_unknown');
-            PRAGMA user_version=1;
+            PRAGMA user_version=2;
             ''')
 
     @contextmanager
@@ -65,6 +68,23 @@ class Store:
                 yield db
         finally:
             db.close()
+
+    def accounts(self) -> list[str]:
+        """运营账号注册表；只存名字，登录态仍由服务端 cookies 目录持有。"""
+        with self.connection() as db:
+            return [str(r["name"]) for r in db.execute("SELECT name FROM account ORDER BY created_at,name")]
+
+    def add_account(self, name: str) -> bool:
+        """幂等新增；返回 True 表示这次真的插入了新账号。"""
+        with self.connection() as db:
+            cursor = db.execute("INSERT OR IGNORE INTO account(name) VALUES(?)", (str(name),))
+            return cursor.rowcount > 0
+
+    def remove_account(self, name: str) -> bool:
+        """仅移出账号列表，不删除 cookie、发布记录或产物。"""
+        with self.connection() as db:
+            cursor = db.execute("DELETE FROM account WHERE name=?", (str(name),))
+            return cursor.rowcount > 0
 
     def create(self, key: str, request: dict[str, Any], snapshot: dict[str, Any]) -> tuple[str, bool]:
         fingerprint = hashlib.sha256(json.dumps(request, sort_keys=True).encode()).hexdigest()

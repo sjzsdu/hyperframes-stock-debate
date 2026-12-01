@@ -78,6 +78,8 @@ class Worker:
         platform = publication["platform"]
         publish_config = config.setdefault("publish", {})
         # 账户随发布记录走，且所有渠道统一用它；不能回落到任务快照里的旧默认值。
+        # 两个字段都要改：SauPublisher 只要看到 publish.account 就会用它覆盖 accounts。
+        publish_config["account"] = publication["account"]
         publish_config.setdefault("accounts", {}).update(
             {name: publication["account"] for name in PLATFORM_LABELS})
         labels = publish_config.get("ai_content_label", {})

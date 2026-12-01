@@ -69,6 +69,28 @@ def test_topics_parses_ranking_and_tolerates_leading_log_lines(tmp_path: Path) -
     assert "大亚圣象" in topics[0].describe() and "000910" in topics[0].describe()
 
 
+def test_topics_keeps_headlines_and_drops_malformed_entries(tmp_path: Path) -> None:
+    """榜单条目自带当日资讯：完整保留，坏条目丢弃，缺字段不当错误。"""
+    payload = {"status": "ok", "items": [
+        {"code": "603773", "name": "沃格光电", "mentions": 28, "hotScore": 654,
+         "headlines": [
+             {"newsId": "n1", "title": "拟定增募资不超15亿元", "summary": "财联社电",
+              "source": "财联社", "publishTime": "2026-11-30T03:14:16-08:00",
+              "url": "https://example.com/a", "matchReason": "数据源原生关联"},
+             {"title": "   "},      # 空标题：丢掉
+             "not-a-dict",          # 类型不对：丢掉
+         ]},
+        {"code": "000001", "name": "平安银行"},  # 没有 headlines：空元组，不是错误
+    ]}
+    topics = _picker(tmp_path, _ranking_runner(payload)).topics()
+
+    assert len(topics[0].headlines) == 1
+    assert topics[0].headlines[0]["title"] == "拟定增募资不超15亿元"
+    assert topics[0].headlines[0]["publishTime"] == "2026-11-30T03:14:16-08:00"
+    assert topics[0].headlines[0]["source"] == "财联社"
+    assert topics[1].headlines == ()
+
+
 def test_topics_passes_the_top_n_flag(tmp_path: Path) -> None:
     seen: list[list[str]] = []
 

@@ -51,6 +51,25 @@ def f10_response(argv):
 
 
 class StockDataClientTests(unittest.TestCase):
+    def test_get_watchlist_marks_auto_added_and_rejects_non_json(self):
+        """选题池靠 note 区分人工自选与 CLI 回写；读不到必须报错，不能返回空列表。"""
+        payload = [
+            {"code": "600180", "name": "*ST瑞茂", "group": "谈股论金",
+             "note": "tangulunjin 2026-11-29", "added_at": "2026-11-29T21:28:37-08:00"},
+            {"code": "000001", "name": "平安银行", "group": "谈股论金",
+             "note": "我手动加的", "added_at": "2026-11-20T10:00:00+08:00"},
+            {"code": "BAD", "name": "坏数据"},
+        ]
+        client = StockDataClient(runner=lambda argv, timeout: "sync log\n" + json.dumps(payload))
+        items = client.get_watchlist("谈股论金")
+        self.assertEqual([item["code"] for item in items], ["600180", "000001"])
+        self.assertTrue(items[0]["auto_added"])
+        self.assertFalse(items[1]["auto_added"])
+        self.assertEqual(items[1]["group"], "谈股论金")
+        broken = StockDataClient(runner=lambda argv, timeout: "watchlist unavailable")
+        with self.assertRaises(StockDataError):
+            broken.get_watchlist()
+
     def test_normalizes_exchange_prefixes(self):
         self.assertEqual(normalize_code("SH600519"), "600519")
         self.assertEqual(normalize_code("000001.SZ"), "000001")

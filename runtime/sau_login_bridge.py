@@ -16,9 +16,14 @@ import argparse
 import asyncio
 import contextlib
 import json
+import os
 from pathlib import Path
+import re
+import select
+import subprocess
 import sys
 import threading
+import time
 from typing import Any
 
 # 在 redirect_stdout 之前捕获，保证事件始终写到真正的 stdout。
@@ -193,6 +198,185 @@ async def _wait_douyin_with_code(page: Any, account_file: str, qrcode_info: dict
         account_file, qrcode_info, page.url)
 
 
+# ── B站：biliup 只认真实 TTY，且登录前还要在 TUI 菜单里选「扫码登录」 ──────
+# 实测（2026-11-30，macOS biliup）：`biliup -u <cookie> login` 先打印
+#   ? 选择一种登录方式 › 账号密码 / ❯ 短信登录 / 扫码登录 / 浏览器登录 / ...
+# 默认停在「短信登录」，必须主动发一次下箭头 + 回车才会走扫码分支，然后才把
+# 二维码写到当前工作目录的 ./qrcode.png（不是 cookies/ 下那套命名）。
+BILIBILI_QR_NAME = "qrcode.png"
+BILIBILI_MENU_TIMEOUT = 60.0
+BILIBILI_POLL_INTERVAL = 0.4
+_ANSI_RE = re.compile(r"\x1b\[[0-9;?]*[ -/]*[@-~]|\x1b\][^\x07]*\x07")
+
+
+def _biliup_binary() -> Path:
+    """biliup 不在 sau_dir 里，路径交给 SAU 运行时模块解析；测试可覆盖本函数。"""
+    from uploader.bilibili_uploader.runtime import ensure_biliup_binary
+    return Path(ensure_biliup_binary(force_check=False))
+
+
+def _strip_ansi(raw: bytes) -> str:
+    return _ANSI_RE.sub("", raw.decode("utf-8", errors="replace")).replace("\r", "\n")
+
+
+def _readable_tail(raw: bytes, limit: int = 300) -> str:
+    """PTY 里全是 ANSI 重绘和 ASCII 二维码方块；失败时只留可读文字做 detail。"""
+    lines = []
+    for line in _strip_ansi(raw).splitlines():
+        line = line.strip()
+        if not line or len(line) > 200 or set(line) <= set("█▀▄ "):
+            continue
+        lines.append(line)
+    return " / ".join(lines[-8:])[-limit:]
+
+
+def _bilibili_menu_steps(text: str) -> int:
+    """算「从当前高亮项到扫码登录还差几下方向键」；解析不出来就按实测默认 1。
+
+    PTY 输出会把每个菜单项之间塞一个空行（\\r\\n 重绘），必须先丢掉空行再数
+    行号，否则「短信登录 → 扫码登录」会被算成 2 步，误选到「浏览器登录」。
+    """
+    lines = [line.strip() for line in text.splitlines() if line.strip()]
+    scan = None
+    for index in range(len(lines) - 1, -1, -1):
+        line = lines[index]
+        if "✔" in line or "选择一种登录方式" in line:
+            continue
+        if "扫码登录" in line:
+            scan = index
+            break
+    if scan is None:
+        return 1
+    current = None
+    for index in range(len(lines) - 1, -1, -1):
+        if "❯" in lines[index]:
+            current = index
+            break
+    if current is None:
+        return 1
+    return max(-6, min(6, scan - current))
+
+
+def _bilibili_login(account_file: Path, root: Path) -> dict:
+    """在桥进程内部给 biliup 造 PTY，自动选扫码登录，把 qrcode.png 回传网页。
+
+    服务端是用 stdin=DEVNULL / stdout=PIPE 拉起桥脚本的，所以 TTY 只能在这里
+    为 biliup 子进程单独创建。子进程**不要** start_new_session：留在桥脚本进程组里，
+    服务端 watchdog 的 killpg 才能把它一起带走，避免留下等扫码的孤儿进程。
+    """
+    try:
+        import pty
+    except ImportError:
+        return {"success": False,
+                "message": "当前系统没有 pty，无法网页登录 B站；请在服务主机终端执行 sau bilibili login --account <账号>"}
+    try:
+        binary = _biliup_binary()
+    except Exception as exc:
+        return {"success": False,
+                "message": f"biliup 不可用：{exc}；请在服务主机安装后复核"}
+    qr = root / BILIBILI_QR_NAME
+    try:
+        qr.unlink()  # 清掉上一次残留，别把旧图当成新二维码
+    except OSError:
+        pass
+    try:
+        master, slave = pty.openpty()
+        proc = subprocess.Popen(
+            [str(binary), "-u", str(account_file), "login"],
+            stdin=slave, stdout=slave, stderr=slave,
+            cwd=str(root), close_fds=True)
+    except OSError as exc:
+        return {"success": False, "message": f"启动 biliup 失败：{exc}"}
+    os.close(slave)
+
+    chunks: list[bytes] = []
+    chunks_lock = threading.Lock()
+
+    def reader() -> None:
+        while True:
+            try:
+                ready, _, _ = select.select([master], [], [], 0.5)
+                if not ready:
+                    continue
+                data = os.read(master, 65536)
+                if not data:
+                    return
+                with chunks_lock:
+                    chunks.append(data)
+            except OSError:
+                return  # master 关闭 / PTY EIO，正常收尾
+
+    watcher = threading.Thread(target=reader, name="biliup-pty-reader", daemon=True)
+    watcher.start()
+    chose_menu = False
+    qr_stamp: tuple[int, int] | None = None
+    qr_seen = False
+    started = time.monotonic()
+    try:
+        while proc.poll() is None:
+            with chunks_lock:
+                raw = b"".join(chunks)
+            clean = _strip_ansi(raw)
+            # 等菜单整块渲染完再算步数，别拿半截输出按错方向键。
+            menu_ready = (all(mark in clean for mark in (
+                "选择一种登录方式", "账号密码", "短信登录", "扫码登录", "浏览器登录"))
+                and "❯" in clean)
+            if not chose_menu and menu_ready:
+                steps = _bilibili_menu_steps(clean)
+                keys = (b"\x1b[B" * steps if steps >= 0 else b"\x1b[A" * (-steps)) + b"\r"
+                try:
+                    os.write(master, keys)
+                    chose_menu = True
+                except OSError:
+                    pass
+            # 菜单顺序若随 biliup 版本变化，确认行会暴露选错的方式；早失败比让用户干等 5 分钟好。
+            if chose_menu and not qr_seen and "✔" in clean:
+                confirmed = clean.rsplit("✔", 1)[-1][:120]
+                if "扫码登录" not in confirmed:
+                    return {"success": False,
+                            "message": "biliup 自动选中了其它登录方式（菜单顺序可能已变化）；"
+                                       "请在服务主机终端执行 sau bilibili login --account <账号>，手动选「扫码登录」"}
+            if qr.is_file():
+                try:
+                    stamp = (qr.stat().st_mtime_ns, qr.stat().st_size)
+                except OSError:
+                    stamp = None
+                if stamp and stamp != qr_stamp:
+                    qr_stamp = stamp
+                    qr_seen = True
+                    _QR_PATHS.add(qr)
+                    emit("qrcode", path=str(qr))
+            if not qr_seen and time.monotonic() - started > BILIBILI_MENU_TIMEOUT:
+                return {"success": False,
+                        "message": "biliup 未生成二维码（登录菜单自动选择可能未生效）；"
+                                   "请在服务主机终端执行 sau bilibili login --account <账号>，手动选「扫码登录」"}
+            time.sleep(BILIBILI_POLL_INTERVAL)
+        code = proc.wait(timeout=5)
+    except Exception as exc:
+        return {"success": False,
+                "message": f"B站登录进程异常：{type(exc).__name__}: {exc}"}
+    finally:
+        if proc.poll() is None:
+            try:
+                proc.kill()
+            except OSError:
+                pass
+        try:
+            os.close(master)
+        except OSError:
+            pass
+        watcher.join(timeout=1)
+    with chunks_lock:
+        raw = b"".join(chunks)
+    tail = _readable_tail(raw)
+    ok = code == 0
+    cookie_note = "已写入 cookie" if account_file.is_file() else "未发现 cookie 文件"
+    detail = f"B站扫码登录{'成功' if ok else '未成功'}（biliup code={code}，{cookie_note}）"
+    if tail and not ok:
+        detail += f"；{tail}"
+    return {"success": ok, "message": detail}
+
+
 async def _login(platform: str, account: str, circuit_dir: str, headless: bool) -> int:
     root = Path(circuit_dir).expanduser().resolve()
     cookies = root / "cookies"
@@ -203,7 +387,8 @@ async def _login(platform: str, account: str, circuit_dir: str, headless: bool) 
 
     stop = threading.Event()
     watcher = None
-    if platform not in CALLBACK_PLATFORMS:
+    # B站的二维码落在 root/qrcode.png，不走 cookies/ 下那套 *_login_qrcode_*.png。
+    if platform not in CALLBACK_PLATFORMS and platform != "bilibili":
         watcher = threading.Thread(
             target=watch_cookie_qrcodes,
             args=(cookies, f"{platform}_{account}_*login_qrcode_*.png", stop),
@@ -212,10 +397,8 @@ async def _login(platform: str, account: str, circuit_dir: str, headless: bool) 
 
     try:
         if platform == "bilibili":
-            # biliup 的登录要真实 tty 才能刷二维码，服务端无显示环境时用不了。
-            emit("failed", detail="B站登录需要本机交互终端；网页暂不支持，请在服务主机本地执行 sau bilibili login")
-            return 1
-        if platform == "douyin":
+            result = await asyncio.to_thread(_bilibili_login, account_file, root)
+        elif platform == "douyin":
             from uploader.douyin_uploader import main as douyin
             douyin._wait_for_douyin_login = _wait_douyin_with_code
             result = await douyin.douyin_cookie_gen(

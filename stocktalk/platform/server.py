@@ -11,8 +11,10 @@ import os
 from pathlib import Path
 import re
 import secrets
+import shutil
 import sys
 import threading
+import time
 from typing import Any
 from uuid import uuid4
 
@@ -22,6 +24,9 @@ from werkzeug.exceptions import HTTPException
 from stocktalk.modules.arcs import arcs_for_format
 from stocktalk.modules.providers.oneapi import OneAPIClient, OneAPIRequestError, validate_dialogue
 from stocktalk.modules.publisher import PLATFORM_LABELS, SauPublisher
+from stocktalk.modules.stock_data import (DEFAULT_WATCHLIST_GROUP, StockDataClient,
+                                          StockDataConfig, StockDataError)
+from stocktalk.modules.topic_picker import TopicError, TopicPicker
 from stocktalk.pipeline import load_config
 from stocktalk.video_types import TypeCatalog, TypeContractError, bind_type
 from .login_flow import LoginFlow
@@ -58,6 +63,16 @@ def _login_bridge_path() -> Path:
 NON_DIALOGUE_MARKERS = ("embedding", "tts", "audio", "image", "vl", "cosyvoice", "rerank")
 NON_DIALOGUE_IDS = {"chat"}
 
+# 账号名会进 cookie 文件名与 sau --account 参数；限定 ASCII 防止路径/命令行把戏。
+ACCOUNT_NAME_RE = re.compile(r"[A-Za-z0-9_-]{1,64}")
+
+
+def validate_account_name(raw: object) -> str:
+    name = str(raw or "").strip()
+    if not ACCOUNT_NAME_RE.fullmatch(name):
+        raise ValueError("账号名只能包含字母、数字、下划线和连字符，长度 1–64")
+    return name
+
 
 def dialogue_models(ids):
     result = []
@@ -67,6 +82,18 @@ def dialogue_models(ids):
             continue
         result.append(model_id)
     return result
+
+
+def _tongstock_executable(configured: str = "tongstock") -> str:
+    """同一台机器上 CLI 与 Web 要找到同一个 tongstock（PATH 常漏 ~/.local/bin）。"""
+    value = str(configured or "tongstock")
+    if Path(value).is_absolute():
+        return value
+    found = shutil.which(value)
+    if found:
+        return found
+    fallback = Path.home() / ".local" / "bin" / value
+    return str(fallback) if fallback.is_file() else value
 
 
 # ── 生成参数：按视频形态动态 ───────────────────────────────────────────────
@@ -167,6 +194,34 @@ FAILURE_PLAYBOOK = {
         "summary": "平台登录态失效或需要人工验证。",
         "actions": ["到「发布渠道」页点开该平台，点「开始登录」", "在弹出的二维码窗口完成扫码或确认，登录状态变绿后再补发"]},
 }
+def _pool_limit(args, *, default: int, cap: int) -> int:
+    """Parse a list-size query parameter. A bad value is a client error, never a
+    500 and never an unbounded CLI call."""
+    raw = args.get("limit")
+    if raw is None or str(raw).strip() == "":
+        return default
+    try:
+        value = int(raw)
+    except (TypeError, ValueError):
+        raise ValueError(f"limit: 需要 1–{cap} 的整数")
+    if not 1 <= value <= cap:
+        raise ValueError(f"limit: 需要 1–{cap} 的整数")
+    return value
+
+
+def _public_headline(raw: object) -> dict[str, str]:
+    """Normalise one tongstock headline for the browser: snake_case, strings only."""
+    item = raw if isinstance(raw, dict) else {}
+    return {
+        "title": str(item.get("title") or "").strip(),
+        "summary": str(item.get("summary") or "").strip(),
+        "source": str(item.get("source") or "").strip(),
+        "publish_time": str(item.get("publishTime") or "").strip(),
+        "url": str(item.get("url") or "").strip(),
+        "match_reason": str(item.get("matchReason") or "").strip(),
+    }
+
+
 DEFAULT_PLAYBOOK = {
     "category": "other", "title": "任务未完成", "retryable": True, "require_ack": False,
     "summary": "任务执行中断，尚未产出可用成片。",
@@ -381,6 +436,77 @@ def create_app(config=None, *, root=Path(".platform"), origin="http://127.0.0.1:
 
     publish_cfg = config.get("publish", {}) or {}
 
+    # ── 运营账号 ────────────────────────────────────────────────────────
+    # 账号注册表在 SQLite；登录态仍在 sau_dir/cookies/{platform}_{account}.json。
+    # 首次升级（账号表为空）把配置里和磁盘上已有的账号一次性迁进来，之后注册表
+    # 就是唯一真源：删除账号不会因残留 cookie 在重启后复活。
+    enabled_platforms = list(publish_cfg.get("platforms") or PLATFORM_LABELS)
+
+    def cookie_dir() -> Path:
+        return (Path(publish_cfg.get("sau_dir") or (Path.home() / ".local/share/stocktalk/sau"))
+                / "cookies").expanduser()
+
+    def has_cookie(platform: str, account: str) -> bool:
+        return (cookie_dir() / f"{platform}_{account}.json").is_file()
+
+    def cookie_names() -> set[str]:
+        directory = cookie_dir()
+        if not directory.is_dir():
+            return set()
+        names: set[str] = set()
+        for platform in enabled_platforms:
+            prefix = platform + "_"
+            for path in directory.glob(f"{prefix}*.json"):
+                name = path.stem[len(prefix):]
+                if ACCOUNT_NAME_RE.fullmatch(name):
+                    names.add(name)
+        return names
+
+    def seed_accounts() -> None:
+        fresh_install = not store.accounts()
+        # 配置里的账号始终可用，即使表里已有别的账号（CLI 改了配置名也能直接用）。
+        configured = [publish_cfg.get("account") or "default"]
+        configured += list((publish_cfg.get("accounts") or {}).values())
+        for raw in configured:
+            try:
+                store.add_account(validate_account_name(raw))
+            except ValueError:
+                continue
+        # 历史 cookie 只在首次升级时迁入；之后注册表是唯一真源，删掉的账号
+        # 不会因为有残留 cookie 而在重启后复活。
+        if not fresh_install:
+            return
+        for raw in sorted(cookie_names()):
+            try:
+                store.add_account(validate_account_name(raw))
+            except ValueError:
+                continue
+
+    seed_accounts()
+
+    # 选题池：tongstock 是唯一真源。榜单/自选分别缓存，避免每次切 tab 都拉起
+    # CLI；失败不进缓存，下一次请求立刻重读。force=1 用于页面上的「刷新」。
+    topics_cfg = config.get("topics", {}) or {}
+    tongstock = _tongstock_executable(str(topics_cfg.get("executable") or "tongstock"))
+    picker = TopicPicker({"topics": {**topics_cfg, "executable": tongstock},
+                          "output": config.get("output", {})})
+    watch_client = StockDataClient(StockDataConfig(
+        executable=tongstock, retries=0,
+        timeout_seconds=float(topics_cfg.get("watchlist_timeout_seconds", 60))))
+    watch_group = str(topics_cfg.get("watchlist_group") or DEFAULT_WATCHLIST_GROUP)
+    topic_ttl = float(topics_cfg.get("cache_seconds", 300))
+    watch_ttl = float(topics_cfg.get("watchlist_cache_seconds", 60))
+    pool_cache: dict[str, tuple[float, Any]] = {}
+
+    def pool_read(key: str, ttl: float, load):
+        now = time.monotonic()
+        cached = pool_cache.get(key)
+        if cached and now - cached[0] < ttl and request.args.get("force") != "1":
+            return cached[1]
+        value = load()
+        pool_cache[key] = (now, value)
+        return value
+
     def _invalidate_probe(platform, account):
         # 登录成功后旧探活结论作废；前端紧接着会重新预检。
         if app.extensions.get("probe_account") == account:
@@ -415,6 +541,8 @@ def create_app(config=None, *, root=Path(".platform"), origin="http://127.0.0.1:
     def error(exc):
         if isinstance(exc, OneAPIRequestError):
             return jsonify(error=exc.public()), 503
+        if isinstance(exc, (TopicError, StockDataError)):
+            return jsonify(error={"code": "TONGSTOCK_UNAVAILABLE", "message": str(exc)}), 503
         if isinstance(exc, Conflict):
             return jsonify(error={"code": "CONFLICT", "message": str(exc)}), 409
         if isinstance(exc, (TypeContractError, ValueError)):
@@ -451,6 +579,37 @@ def create_app(config=None, *, root=Path(".platform"), origin="http://127.0.0.1:
         default = configured if configured in available else (available[0] if available else "")
         return jsonify(models=[{"id": m, "capability": "chat"} for m in available],
                        default=default, source="oneapi")
+
+    @app.get("/api/topics")
+    def topic_pool():
+        """当日 tongstock 热门榜；每条自带当日资讯，published 取自守护进程的轮转账本。"""
+        limit = _pool_limit(request.args, default=10, cap=50)
+
+        def load():
+            used = picker.ledger() or {}
+            items = []
+            for topic in picker.topics(top=limit):
+                raw = used.get(topic.code) if isinstance(used, dict) else None
+                record = raw if isinstance(raw, dict) else {}
+                items.append({"rank": topic.rank, "code": topic.code, "name": topic.name,
+                              "mentions": topic.mentions, "hot_score": topic.hot_score,
+                              "published": bool(record.get("published")),
+                              "runs": int(record.get("runs") or 0),
+                              "headlines": [_public_headline(h) for h in getattr(topic, "headlines", ())]})
+            return {"items": items, "limit": limit}
+        # 数量参与缓存键：把 10 改成 50 必须真的重取榜单，不能复用上一次的结果。
+        return jsonify(pool_read(f"topics:{limit}", topic_ttl, load))
+
+    @app.get("/api/watchlist")
+    def watchlist_pool():
+        """tongstock 自选（最新在前）；auto_added 标记 CLI 自动回写的历史条目。"""
+        limit = _pool_limit(request.args, default=30, cap=100)
+
+        def load():
+            entries = watch_client.get_watchlist(watch_group)
+            return {"group": watch_group, "items": entries[:limit], "total": len(entries),
+                    "limit": limit}
+        return jsonify(pool_read(f"watchlist:{limit}", watch_ttl, load))
 
     @app.get("/api/params")
     def params():
@@ -545,19 +704,15 @@ def create_app(config=None, *, root=Path(".platform"), origin="http://127.0.0.1:
         return send_file(path, as_attachment=path.suffix.lower() not in (".mp4", ".png", ".jpg", ".wav", ".mp3"))
 
     def unified_account(requested=None):
-        """工作台只有一个账号；旧的 publish.accounts 只在没有单一账号时兜底读取。
-
-        多账号时代已经过去：即使旧配置按平台写了不同名字，也只取唯一值，
-        否则一律回落到 default，避免「看起来统一、实际各发各的」。
-        """
+        """所有渠道共用一个运营账号，名字必须来自注册表（未新增的账号不可用）。"""
         publish = config.get("publish", {}) or {}
         raw = requested or publish.get("account")
         if not raw:
             legacy = [str(v) for v in (publish.get("accounts") or {}).values() if v]
             raw = legacy[0] if legacy and len(set(legacy)) == 1 else None
-        name = str(raw or "default")
-        if not re.fullmatch(r"[A-Za-z0-9_-]{1,64}", name):
-            raise ValueError("统一账号名只能包含字母、数字、下划线和连字符")
+        name = validate_account_name(raw or "default")
+        if name not in store.accounts():
+            raise ValueError(f"账号 {name} 尚未添加，请先在「发布渠道」页新增")
         return name
 
     def publisher_config(account):
@@ -568,27 +723,43 @@ def create_app(config=None, *, root=Path(".platform"), origin="http://127.0.0.1:
         publish["accounts"] = {p: account for p in PLATFORM_LABELS}
         return cfg
 
-    def cookie_accounts():
-        """所有启用平台都有 cookie 的账号名；空集合表示 cookie 目录还不存在。"""
-        publish = config.get("publish", {}) or {}
-        enabled = publish.get("platforms") or list(PLATFORM_LABELS)
-        cookie_dir = Path(publish.get("sau_dir") or (Path.home() / ".local/share/stocktalk/sau")) / "cookies"
-        if not cookie_dir.is_dir():
-            return set()
-        per_platform = []
-        for platform in enabled:
-            names = {path.stem[len(platform) + 1:] for path in cookie_dir.glob(f"{platform}_*.json")
-                     if path.stem.startswith(platform + "_") and re.fullmatch(r"[A-Za-z0-9_-]{1,64}", path.stem[len(platform) + 1:])}
-            per_platform.append(names)
-        return set.intersection(*per_platform) if per_platform else set()
-
-    def account_options(account):
-        """统一账号候选：当前账号 + 所有已启用平台都已有 cookie 的账号。"""
-        options = [account]
-        for name in sorted(cookie_accounts()):
-            if name not in options:
-                options.append(name)
+    def account_options(account=None):
+        """统一账号候选来自注册表，不再靠 cookie 交集猜。"""
+        options = store.accounts()
+        if account and account not in options:
+            options.insert(0, account)
         return options
+
+    def account_records(account):
+        """给渠道页的账号概览：逐平台是否已有 cookie（不等于探活成功）。"""
+        return [{"name": name, "current": name == account,
+                 "default": name == str(publish_cfg.get("account") or "default"),
+                 "logged_in": [p for p in enabled_platforms if has_cookie(p, name)],
+                 "total": len(enabled_platforms)}
+                for name in account_options(account)]
+
+    @app.route("/api/accounts", methods=["GET", "POST"])
+    def accounts():
+        """运营账号注册表；登录态不经过 API，只按名字汇总 cookie 出现情况。"""
+        account = unified_account(request.args.get("account"))
+        if request.method == "GET":
+            return jsonify(accounts=account_records(account), current=account,
+                           default=str(publish_cfg.get("account") or "default"))
+        data = request.get_json(silent=True) or {}
+        if not isinstance(data, dict) or set(data) - {"name"}:
+            raise ValueError("仅接受 name 字段")
+        name = validate_account_name(data.get("name"))
+        created = store.add_account(name)
+        return jsonify(name=name, created=created), 201 if created else 200
+
+    @app.delete("/api/accounts/<name>")
+    def remove_account(name):
+        name = validate_account_name(name)
+        if name == str(publish_cfg.get("account") or "default"):
+            raise Conflict("配置中的默认账号不能删除")
+        if not store.remove_account(name):
+            abort(404)
+        return jsonify(name=name, deleted=True)
 
     @app.get("/api/publish/status")
     def publish_status():
@@ -615,18 +786,23 @@ def create_app(config=None, *, root=Path(".platform"), origin="http://127.0.0.1:
             else:
                 state, message = "unchecked", "尚未探活"
             suffix = f" --account {account}" if account != "default" else ""
+            next_action = {
+                "unavailable": "服务端未安装发布工具（SAU），网页无法发起登录；需在部署环境安装后再复核",
+                "action_required": "点「开始登录」，在弹出的二维码窗口里用 App 扫码或确认即可，无需接触主机",
+                "unknown": "探活超时不等于登录失效，点「检查登录状态」复核",
+                "unchecked": "点「检查登录状态」做一次探活",
+                "ready": "无需操作，可以发布",
+            }[state]
+            if platform == "bilibili" and state == "action_required":
+                # B站由服务主机用伪终端驱动 biliup，二维码回传网页；不要再提示去开终端。
+                next_action = ("点「开始登录」，网页会显示 B站二维码；用 B站 App 扫码并在手机上确认，"
+                               "等服务主机写入 cookie 即完成，无需打开终端")
             platforms.append({
                 "id": platform, "label": label, "state": state,
                 "message": result.get("detail") or message,
                 "checked_at": result.get("checked_at"),
                 "login_command": f"sau {platform} login" + suffix,
-                "next_action": {
-                    "unavailable": "服务端未安装发布工具（SAU），网页无法发起登录；需在部署环境安装后再复核",
-                    "action_required": "点「开始登录」，在弹出的二维码窗口里用 App 扫码或确认即可，无需接触主机",
-                    "unknown": "探活超时不等于登录失效，点「检查登录状态」复核",
-                    "unchecked": "点「检查登录状态」做一次探活",
-                    "ready": "无需操作，可以发布",
-                }[state],
+                "next_action": next_action,
             })
         return jsonify(platforms=platforms, account=account, accounts=account_options(account),
                        tool_ready=tool_ready, checked_at=app.extensions.get("probe_checked_at"))
@@ -787,9 +963,10 @@ def create_app(config=None, *, root=Path(".platform"), origin="http://127.0.0.1:
             from stocktalk.modules.publisher import parse_publish_at
             schedule = parse_publish_at(str(schedule).replace("T", " "))
         account = unified_account(data.get("account"))
-        logged_in = cookie_accounts()
-        if logged_in and account not in logged_in:
-            raise ValueError("该账户还没有全部渠道的已登录 cookie，请先在服务主机逐平台登录")
+        # 按「本次要发的平台」校验，不再要求新账号先把所有渠道都登录一遍。
+        # cookie 目录里一个账号都没有时（沙箱/未装 SAU）保持放行，由 Worker 探活兜底。
+        if cookie_names() and not has_cookie(platform, account):
+            raise ValueError(f"账号 {account} 还没有 {PLATFORM_LABELS[platform]} 的已登录 cookie，请先为该账号登录该平台")
         options = {"schedule": schedule, "ai_declaration": data["ai_declaration"],
                    "canvas": config.get("publish", {}).get("platform_canvas", {}).get(platform, task["result"]["canvas"])}
         publication_id = store.publish(task_id, platform, account, options, data.get("retry_of"))

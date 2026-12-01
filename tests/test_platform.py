@@ -4,10 +4,12 @@ import json
 from pathlib import Path
 import subprocess
 import shutil
+from types import SimpleNamespace
 
 import pytest
 
 import stocktalk.platform.server as server_module
+from stocktalk.modules.topic_picker import TopicError
 from stocktalk.platform.demo import DemoPipeline, DemoPublisher
 from stocktalk.platform.desktop import viewer_url
 from stocktalk.platform.server import create_app, dialogue_models
@@ -131,6 +133,134 @@ def test_workspace_uses_dialogs_instead_of_inline_detail(app):
     # 发布表单只在 Web 端，且位于详情弹窗的发布分区里。
     assert b'class="publish-form"' in client.get('/', base_url=ORIGIN).data
     assert b'class="publish-form"' not in client.get('/desktop', base_url=ORIGIN).data
+
+
+def test_topic_pool_reads_tongstock_without_faking_empty_data(tmp_path, monkeypatch):
+    """选题池：榜单/自选走服务端适配器；tongstock 失败必须显式报 503。"""
+    class FakePicker:
+        def __init__(self, config):
+            assert config["topics"]["executable"] == "/fixture/tongstock"
+
+        def ledger(self):
+            return {"603773": {"published": True, "runs": 2}}
+
+        def topics(self, top=10):
+            return [SimpleNamespace(rank=1, code="603773", name="沃格光电", mentions=28, hot_score=654,
+                                    headlines=({"title": "2连板沃格光电：拟定增募资不超15亿元",
+                                                "summary": "财联社11月30日电，公司拟向特定对象发行A股股票…",
+                                                "source": "财联社",
+                                                "publishTime": "2026-11-30T03:14:16-08:00",
+                                                "url": "https://api3.cls.cn/share/article/2548546",
+                                                "matchReason": "数据源原生关联"},))]
+
+    class FakeClient:
+        def __init__(self, config):
+            pass
+
+        def get_watchlist(self, group):
+            assert group == "谈股论金"
+            return [
+                {"code": "600180", "name": "*ST瑞茂", "note": "tangulunjin 2026-11-29",
+                 "added_at": "2026-11-29T21:28:37-08:00", "auto_added": True},
+                {"code": "000001", "name": "平安银行", "note": "手动", "added_at": "2026-11-20T10:00:00+08:00",
+                 "auto_added": False},
+            ]
+
+    monkeypatch.setattr(server_module, "TopicPicker", FakePicker)
+    monkeypatch.setattr(server_module, "StockDataClient", FakeClient)
+    monkeypatch.setattr(server_module, "_tongstock_executable", lambda configured: "/fixture/tongstock")
+    config = load_config()
+    config["video_types_dir"] = str(Path(__file__).resolve().parents[1] / "examples/video_types")
+    local = create_app(config, root=tmp_path, models=lambda: ["fixture-model"],
+                       pipeline_factory=DemoPipeline, publisher_factory=DemoPublisher)
+    local.config["TESTING"] = True
+    client, _ = browser(local)
+
+    topics = client.get("/api/topics", base_url=ORIGIN)
+    assert topics.status_code == 200
+    first = topics.json["items"][0]
+    assert {k: first[k] for k in ("rank", "code", "name", "mentions", "hot_score", "published", "runs")} == {
+        "rank": 1, "code": "603773", "name": "沃格光电", "mentions": 28, "hot_score": 654,
+        "published": True, "runs": 2}
+    # 资讯随榜单一起下发（tongstock topic 的 headlines），并统一成前端直接消费的 snake_case。
+    assert first["headlines"] == [{"title": "2连板沃格光电：拟定增募资不超15亿元",
+                                   "summary": "财联社11月30日电，公司拟向特定对象发行A股股票…",
+                                   "source": "财联社", "publish_time": "2026-11-30T03:14:16-08:00",
+                                   "url": "https://api3.cls.cn/share/article/2548546",
+                                   "match_reason": "数据源原生关联"}]
+    assert topics.json["limit"] == 10
+    watchlist = client.get("/api/watchlist", base_url=ORIGIN)
+    assert watchlist.status_code == 200
+    assert watchlist.json["group"] == "谈股论金" and watchlist.json["total"] == 2
+    assert [item["auto_added"] for item in watchlist.json["items"]] == [True, False]
+
+    def fail(self, top=10):
+        raise TopicError("tongstock topic 超时（120s），今日榜单取不到。")
+
+    monkeypatch.setattr(FakePicker, "topics", fail)
+    broken = client.get("/api/topics?force=1", base_url=ORIGIN)
+    assert broken.status_code == 503
+    assert broken.json["error"]["code"] == "TONGSTOCK_UNAVAILABLE"
+    assert "超时" in broken.json["error"]["message"]
+
+    page = client.get("/", base_url=ORIGIN).data
+    for marker in (b'data-view="topics"', b'data-view="watchlist"', b'id="topic-list"',
+                   b'id="news-list"', b'id="news-add"', b'id="topic-limit"',
+                   b'id="watchlist-list"', b'id="show-auto"', b'id="refresh-topics"'):
+        assert marker in page, marker
+    root = Path(__file__).resolve().parents[1]
+    js = (root / "stocktalk/platform/static/workbench.js").read_text(encoding="utf-8")
+    source = (root / "frontend/workbench.ts").read_text(encoding="utf-8")
+    for text in ("/api/topics?limit=", "/api/watchlist", "show-auto", "news-list", "headlines"):
+        assert text in js and text in source, text
+
+
+def test_topic_pool_limit_is_part_of_the_cache_key(tmp_path, monkeypatch):
+    """改条数就是换一份榜单：limit 必须进缓存键，否则 10→20 会拿到 10 条的旧结果。"""
+    seen: list[int] = []
+
+    class FakePicker:
+        def __init__(self, config):
+            pass
+
+        def ledger(self):
+            return {}
+
+        def topics(self, top=10):
+            seen.append(top)
+            return [SimpleNamespace(rank=i, code=f"{i:06d}", name=f"股票{i}", mentions=i,
+                                    hot_score=float(i), headlines=())
+                    for i in range(1, top + 1)]
+
+    class FakeClient:
+        def __init__(self, config):
+            pass
+
+        def get_watchlist(self, group):
+            return []
+
+    monkeypatch.setattr(server_module, "TopicPicker", FakePicker)
+    monkeypatch.setattr(server_module, "StockDataClient", FakeClient)
+    monkeypatch.setattr(server_module, "_tongstock_executable", lambda configured: "/fixture/tongstock")
+    config = load_config()
+    config["video_types_dir"] = str(Path(__file__).resolve().parents[1] / "examples/video_types")
+    local = create_app(config, root=tmp_path, models=lambda: ["fixture-model"],
+                       pipeline_factory=DemoPipeline, publisher_factory=DemoPublisher)
+    local.config["TESTING"] = True
+    client, _ = browser(local)
+
+    narrow = client.get("/api/topics", base_url=ORIGIN).json
+    assert len(narrow["items"]) == 10 and narrow["limit"] == 10
+    wide = client.get("/api/topics?limit=20", base_url=ORIGIN).json
+    assert len(wide["items"]) == 20 and wide["limit"] == 20
+    # 同参数第二次命中缓存，不会重复拉起 CLI
+    assert client.get("/api/topics?limit=20", base_url=ORIGIN).json["items"][0]["code"] == "000001"
+    assert seen == [10, 20]
+    # 非法条数是 400，不能变成 500，也不能悄悄吞掉
+    for bad_limit in ("abc", "0", "999"):
+        bad = client.get(f"/api/topics?limit={bad_limit}", base_url=ORIGIN)
+        assert bad.status_code == 400, bad_limit
+        assert bad.json["error"]["code"] == "INVALID_INPUT"
 
 
 def test_login_modal_wires_async_qrcode_and_code_endpoints(app):
@@ -396,6 +526,7 @@ def test_preflight_without_sau_returns_status_instead_of_error(app):
     local = create_app({}, root=app.extensions["store"].root,
                        models=lambda: ["fixture-model"], publisher_factory=NoSau)
     local.config["TESTING"] = True
+    local.extensions["store"].add_account("main")
     client, headers = browser(local)
     response = client.post("/api/preflight", base_url=ORIGIN, headers=headers,
                            json={"platforms": ["bilibili"], "account": "main"})
@@ -413,6 +544,7 @@ def test_web_login_streams_qrcode_and_success(tmp_path):
               'sleep 0.1\n'
               'echo \'{"event":"success","detail":"扫码成功"}\'\n')
     local, sau, qr = login_app(tmp_path, script)
+    local.extensions["store"].add_account("main")
     client, headers = browser(local)
     local.extensions["probe"] = {"douyin": {"ok": False, "checked_at": "stale"}}
     local.extensions["probe_account"] = "main"
@@ -629,8 +761,11 @@ def test_one_global_account_picker_for_all_channels(app):
     assert b'<input type="hidden" name="account"' in page
     # 登录是网页按钮（服务端代执行），不再向用户展示要手动敲的命令。
     assert b'id="wizard-login"' in page and b'id="copy-command"' not in page
+    assert b'id="add-account"' in page and b'id="account-dialog"' in page
+    assert b'id="account-list"' in page and b'name="account"' in page
     source = (Path(__file__).resolve().parents[1] / "frontend/workbench.ts").read_text(encoding="utf-8")
     assert "stocktalk.account." not in source  # 不再按渠道各存一份账号
+    assert "/api/accounts" in source  # 新增账号走注册表接口
 
 
 def test_param_specs_include_help_text(app):
@@ -677,6 +812,17 @@ def test_publish_status_carries_login_guidance(app):
         assert item["next_action"]
 
 
+def test_bilibili_status_points_to_web_scan_not_terminal(app):
+    """B站掉线时网页要引导扫码，不能再暗示「网页不支持、去开终端」。"""
+    app.extensions["probe"] = {"bilibili": {"ok": False, "checked_at": "2026-11-30T00:00:00Z"}}
+    app.extensions["probe_account"] = "default"
+    data = app.test_client().get("/api/publish/status", base_url=ORIGIN).json
+    item = next(p for p in data["platforms"] if p["id"] == "bilibili")
+    assert item["state"] == "action_required"
+    assert "网页会显示 B站二维码" in item["next_action"]
+    assert "无需打开终端" in item["next_action"]
+
+
 def app_with_cookies(tmp_path, accounts):
     """隔离的 cookie 目录：所有渠道都登录了 accounts 里的账号。"""
     config = load_config()
@@ -710,11 +856,89 @@ def test_publication_rejects_account_without_cookies(tmp_path):
     client, headers = browser(local)
     task_id = submit(client, headers).json["id"]
     assert local.extensions["worker"].once()
+    added = client.post("/api/accounts", base_url=ORIGIN, headers=headers, json={"name": "main"})
+    assert added.status_code == 201 and added.json["name"] == "main"
     created = client.post(f"/api/tasks/{task_id}/publications", base_url=ORIGIN, headers=headers,
                           json={"platform": "bilibili", "account": "main", "reviewed": True, "ai_declaration": True})
     # 已有 cookie 目录时，未登录过的账号必须被拒绝，不能悄悄回落到 default。
     assert created.status_code == 400
     assert "cookie" in created.json["error"]["message"]
+
+
+def test_account_registry_crud_and_status_options(tmp_path):
+    """新增账号落库后立即可选；删除只移出列表，默认账号受保护。"""
+    local = app_with_cookies(tmp_path, ["default"])
+    client, headers = browser(local)
+    listing = client.get("/api/accounts", base_url=ORIGIN).json
+    assert listing["current"] == "default" and listing["default"] == "default"
+    assert [a["name"] for a in listing["accounts"]] == ["default"]
+    created = client.post("/api/accounts", base_url=ORIGIN, headers=headers, json={"name": "branch_a"})
+    assert created.status_code == 201 and created.json["created"] is True
+    again = client.post("/api/accounts", base_url=ORIGIN, headers=headers, json={"name": "branch_a"})
+    assert again.status_code == 200 and again.json["created"] is False
+    assert client.post("/api/accounts", base_url=ORIGIN, headers=headers,
+                       json={"name": "bad name"}).status_code == 400
+    assert client.post("/api/accounts", base_url=ORIGIN, headers=headers,
+                       json={"name": "x", "extra": 1}).status_code == 400
+    selected = client.get("/api/accounts?account=branch_a", base_url=ORIGIN).json
+    record = next(a for a in selected["accounts"] if a["name"] == "branch_a")
+    assert selected["current"] == "branch_a" and record["logged_in"] == []
+    assert record["total"] == len(load_config()["publish"]["platforms"])
+    assert record["default"] is False
+    status = client.get("/api/publish/status?account=branch_a", base_url=ORIGIN).json
+    assert {p["id"] for p in status["platforms"]} == set(PLATFORM_LABELS)
+    assert "branch_a" in status["accounts"] and "default" in status["accounts"]
+    assert client.delete("/api/accounts/default", base_url=ORIGIN, headers=headers).status_code == 409
+    assert client.delete("/api/accounts/branch_a", base_url=ORIGIN, headers=headers).status_code == 200
+    assert client.get("/api/publish/status?account=branch_a", base_url=ORIGIN).status_code == 400
+    assert client.delete("/api/accounts/branch_a", base_url=ORIGIN, headers=headers).status_code == 404
+
+
+def test_worker_publishes_with_account_from_publication_record(tmp_path):
+    """发布记录里的账号必须真正下发到 sau，不能被任务快照的 default 覆盖。"""
+    local = app_with_cookies(tmp_path, ["branch_b"])
+    seen = []
+
+    class CapturePublisher(DemoPublisher):
+        def __init__(self, config):
+            super().__init__(config)
+            seen.append((config["publish"]["account"], dict(config["publish"]["accounts"])))
+
+    local.extensions["worker"].publisher_factory = CapturePublisher
+    client, headers = browser(local)
+    task_id = submit(client, headers).json["id"]
+    assert local.extensions["worker"].once()
+    created = client.post(f"/api/tasks/{task_id}/publications", base_url=ORIGIN, headers=headers,
+                          json={"platform": "douyin", "account": "branch_b", "reviewed": True, "ai_declaration": True})
+    assert created.status_code == 202
+    assert local.extensions["worker"].once()
+    assert seen and seen[-1][0] == "branch_b"
+    assert set(seen[-1][1].values()) == {"branch_b"}
+    assert client.get(f"/api/tasks/{task_id}/publications", base_url=ORIGIN).json["publications"][0]["status"] == "succeeded"
+
+
+def test_publication_only_requires_cookie_for_selected_platform(tmp_path):
+    """多账号只登录了一个平台时，仍可发布到该平台；其他平台要先登录。"""
+    sau = tmp_path / "sau"
+    (sau / "cookies").mkdir(parents=True)
+    (sau / "cookies" / "douyin_branch_c.json").write_text("{}")
+    config = load_config()
+    config["video_types_dir"] = str(Path(__file__).resolve().parents[1] / "examples/video_types")
+    config["publish"]["sau_dir"] = str(sau)
+    local = create_app(config, root=tmp_path / "platform", models=lambda: ["fixture-model"],
+                       pipeline_factory=DemoPipeline, publisher_factory=DemoPublisher)
+    local.config["TESTING"] = True
+    client, headers = browser(local)
+    assert client.post("/api/accounts", base_url=ORIGIN, headers=headers,
+                       json={"name": "branch_c"}).status_code in (200, 201)  # 历史 cookie 首启已迁入
+    task_id = submit(client, headers).json["id"]
+    assert local.extensions["worker"].once()
+    allowed = client.post(f"/api/tasks/{task_id}/publications", base_url=ORIGIN, headers=headers,
+                          json={"platform": "douyin", "account": "branch_c", "reviewed": True, "ai_declaration": True})
+    assert allowed.status_code == 202
+    blocked = client.post(f"/api/tasks/{task_id}/publications", base_url=ORIGIN, headers=headers,
+                          json={"platform": "bilibili", "account": "branch_c", "reviewed": True, "ai_declaration": True})
+    assert blocked.status_code == 400 and "cookie" in blocked.json["error"]["message"]
 
 
 def test_snapshot_survives_type_removal_and_config_changes(app):

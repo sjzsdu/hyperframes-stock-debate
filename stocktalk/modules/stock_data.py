@@ -44,6 +44,12 @@ Runner = Callable[[Sequence[str], float], str]
 # Datasets without which the script cannot describe the business itself.
 REQUIRED_DATASETS: frozenset[str] = frozenset({"f10", "financials", "board"})
 
+# Web 选题池读取的 tongstock 自选分组，以及 CLI 自动回写时用的备注前缀。
+# 两处共用同一常量：页面靠它把「自动生成的历史」与「人工收的股票」分开，
+# 否则每做一期视频就往选题池里再塞一只，形成制作→自选→制作的循环。
+DEFAULT_WATCHLIST_GROUP = "谈股论金"
+AUTO_WATCHLIST_NOTE_PREFIX = "tangulunjin "
+
 
 @dataclass(frozen=True)
 class StockDataConfig:
@@ -1045,6 +1051,36 @@ class StockDataClient:
             "items": [normalized for item in items if isinstance(item, Mapping)
                       and (normalized := self._normalize_news(item))["title"]],
         }
+
+    def get_watchlist(self, group: str = DEFAULT_WATCHLIST_GROUP) -> list[dict[str, Any]]:
+        """Read one tongstock watchlist group, newest first, for the web pool.
+
+        This is a read-only adapter over ``tongstock watchlist --json -g <group>``.
+        Unreadable output raises instead of returning an empty list: an empty
+        pool must never be mistaken for "the CLI is down" (or vice versa).
+        """
+        payload = self._parse_payload(self._invoke("watchlist", "--json", "-g", str(group)))
+        if not isinstance(payload, list):
+            raise StockDataError("tongstock watchlist returned non-JSON data where a list was required")
+        entries: list[dict[str, Any]] = []
+        seen: set[str] = set()
+        for item in payload:
+            if not isinstance(item, Mapping):
+                continue
+            code = str(item.get("code") or "").strip()
+            if not re.fullmatch(r"\d{6}", code) or code in seen:
+                continue
+            note = str(item.get("note") or "")
+            seen.add(code)
+            entries.append({
+                "code": code,
+                "name": str(item.get("name") or "").strip(),
+                "group": str(item.get("group") or group),
+                "note": note,
+                "added_at": str(item.get("added_at") or ""),
+                "auto_added": note.strip().lower().startswith(AUTO_WATCHLIST_NOTE_PREFIX),
+            })
+        return entries
 
     @staticmethod
     def _normalize_news(item: Mapping[str, Any]) -> dict[str, Any]:

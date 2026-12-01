@@ -6,6 +6,6 @@ dialogue:
     api_key_env: ONEAPI_API_KEY
 # video_types_dir: /absolute/path/to/video_types
 # publish:
-#   account: default                      # 所有渠道统一使用这一个账号
+#   account: default                      # 默认运营账号；其他账号在 Web 页新增
 #   sau_dir: /absolute/path/to/sau
 #   sau_executable: /absolute/path/to/sau/.venv/bin/sau

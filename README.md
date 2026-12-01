@@ -12,7 +12,9 @@ uv pip install --python .venv/bin/python -e '.[web,dev]'
 
 选择 `行情速览`、`demo-fixture` 和六位股票代码，生成后审阅成片、脚本及封面，执行发布预检，确认后在报告中看到 `已发布`。界面始终标记离线验收模式；该路径不代表真实行情/对话/TTS/HyperFrames 或真实平台发布通过。无密钥端到端复跑：`.venv/bin/python scripts/verify_platform.py`。
 
-生产使用（仅本机单运营者）：通过进程环境注入 `ONEAPI_API_KEY`，不要写入配置文件或数据库，参见 `.env.example`（程序不会自动加载 `.env`）。运行 `.venv/bin/tangulunjin-web --config config.platform.yaml --data-dir .platform/live`，界面从网关实时读取模型目录。未配置令牌或目录不可用时禁止创建任务；不会切换供应商。CLI 的旧 provider 配置会明确提示迁移。语音、行情、渲染和封面工具仍需按下文准备。
+生产使用（仅本机单运营者，可运营多个发布账号）：通过进程环境注入 `ONEAPI_API_KEY`，不要写入配置文件或数据库，参见 `.env.example`（程序不会自动加载 `.env`）。运行 `.venv/bin/tangulunjin-web --config config.platform.yaml --data-dir .platform/live`，界面从网关实时读取模型目录。未配置令牌或目录不可用时禁止创建任务；不会切换供应商。CLI 的旧 provider 配置会明确提示迁移。语音、行情、渲染和封面工具仍需按下文准备。
+
+多账号运营：在网页「发布渠道 → ＋ 新增账号」创建账号名（字母/数字/下划线/连字符，1–64 字符），账号注册表存在任务库；首次启动会把配置里和历史 cookie 里的账号一次性迁入。每个账号需要分别逐平台登录（cookie 文件名是 `{platform}_{account}.json`），顶部下拉切换后，渠道状态、预检与发布账号一起切换；发布只要求目标平台有该账号的 cookie。删除账号只把它移出列表，不删除 cookie、历史发布记录或产物。API：`GET/POST /api/accounts`、`DELETE /api/accounts/<name>`。
 
 ### 容器部署
 
@@ -224,7 +226,7 @@ cd ../..
 
 完整平台清单与登录命令见[多平台自动发布](#多平台自动发布)；不确定谁掉线就直接跑 `tangulunjin --check`。
 
-B站特殊：它的上传走外部 `biliup` 二进制（首次使用时自动下载），且**登录必须在交互终端里执行**。
+B站特殊：上传走外部 `biliup` 二进制（首次使用时自动下载）。网页「开始登录」会在服务主机用伪终端启动 `biliup login`、自动选「扫码登录」，再把 `qrcode.png` 回传到弹窗，用 B站 App 扫码即可，**无需打开终端**。仅当 biliup 登录菜单顺序变化、自动选择失败时，才需在服务主机终端执行 `sau bilibili login --account <账号>` 手动选「扫码登录」。二进制位于 `$HOME/.social-auto-upload/tools/biliup/<os>-<arch>/biliup`，容器部署要保证该 HOME 持久化，否则每次重启都要重新下载。
 
 **批量与选择性发布：**
 
@@ -620,6 +622,7 @@ tangulunjin --daemon-status && tangulunjin --daemon-install
 - 镜像 `sjzsdu/stock-video-sau:latest`（linux/amd64），仅在 push tag 时构建并同时推 `latest` 与同名版本 tag（push main 只跑 CI 检查）；源码只从校验过的 `e9cddcc` git 快照导出。
 - 镜像只自包含 `/opt/sau`（SAU 源码 + `.venv`（含 `bin/sau`）+ `.browsers`）；deploy 用 `docker run --rm -v <dir>:/export --entrypoint sh sjzsdu/stock-video-sau:latest -c 'cp -a /opt/sau/. /export/'` 导出后挂进主容器。系统库/字体由主镜像提供，对照清单见 `runtime/BROWSER_LIBS.md`。
 - 网页扫码登录是异步会话，deploy 侧按以下契约对接：`POST /api/publish/login` 立即返回 `{session_id}`；`GET /api/publish/login/status?session=<id>` 返回 `{state,qrcode,detail,platform,account}`（`state` = `pending|qrcode|success|awaiting_code|failed|timeout`，`qrcode` 是 `data:image/png;base64,...`）；`POST /api/publish/login/code` 收 `{session,code}` 写入 `<sau_dir>/verify_code.txt`。同一时刻只允许一个会话，冲突返回 409 `{"error":{"code":"CONFLICT",...}}`。
+- B站是唯一不走浏览器回调的平台：登录桥用 PTY 驱动 `biliup`，自动在 TUI 菜单里选「扫码登录」，二维码来自 `<sau_dir>/qrcode.png`（不是 `cookies/` 下的 `*_login_qrcode_*.png`）；事件协议与其它平台完全一致，成功后由 `biliup` 把 cookie 写到 `<sau_dir>/cookies/bilibili_<account>.json`。
 - 仍读 `publish.sau_dir` / `sau_executable` / `account` / `headless`；可选 `publish.login_timeout_seconds` 覆盖默认 300s。cookie json 留在服务端 cookies 目录，不回传网页。
 
 **首次使用：逐平台扫码登录一次（cookie 会保存，之后无需再登录）：**
@@ -629,7 +632,7 @@ cd $HOME/.local/share/stocktalk/sau
 uv sync                                       # 初始化 sau 环境（首次）
 
 uv run sau douyin    login --account default  # 每个平台各登录一次
-uv run sau bilibili  login --account default
+uv run sau bilibili  login --account default  # B站也可直接在网页点「开始登录」扫码
 uv run sau kuaishou  login --account default
 uv run sau tencent   login --account default  # 视频号
 uv run sau baijiahao login --account default
@@ -648,7 +651,7 @@ cd ../..
 ```yaml
 publish:
   platforms: [douyin, bilibili, kuaishou, tencent, baijiahao]
-  accounts: {douyin: default, bilibili: default, ...}  # 每平台的账号名
+  accounts: {douyin: default, bilibili: default, ...}  # 旧字段：仅兼容 CLI；Web 多账号以任务库注册表为准
   headless: true
   preflight: true            # 上传前用 sau <p> check 验 cookie，失效平台直接跳过
   retries: 1                 # 上传失败的平台在同一轮内自动重试

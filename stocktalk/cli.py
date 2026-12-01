@@ -45,6 +45,7 @@ from stocktalk.modules.publisher import (
     parse_publish_at,
 )
 from stocktalk.modules.review import COVER_LABELS, video_inventory
+from stocktalk.modules.stock_data import AUTO_WATCHLIST_NOTE_PREFIX, DEFAULT_WATCHLIST_GROUP
 from stocktalk.modules.topic_picker import HotTopic, TopicError, TopicPicker
 from stocktalk.pipeline import Pipeline, PipelineError, load_config
 
@@ -375,6 +376,8 @@ def _check(config: dict) -> int:
         print("  需要重新登录的平台（在 publish.sau_dir 配置的外置运行目录下执行）:")
         for platform in failed:
             print(f"    uv run sau {platform} login --account {account.get(platform, 'default')}")
+        if "bilibili" in failed:
+            print("    B站也可直接在网页「发布渠道 → 开始登录」扫码；终端命令只是菜单异常时的兜底。")
     if unconfirmed:
         print("  探活没问出结果的平台（先单独重试一次；**别急着重新登录**，那会覆盖现有 cookie）:")
         for platform in unconfirmed:
@@ -820,7 +823,7 @@ def _collect_targets(args: argparse.Namespace, parser: argparse.ArgumentParser) 
 # tongstock 自选股：每期目标个股开跑前入列（best-effort，失败不阻断制作/发布）
 # ---------------------------------------------------------------------------
 
-WATCHLIST_GROUP = "谈股论金"
+WATCHLIST_GROUP = DEFAULT_WATCHLIST_GROUP
 WATCHLIST_TIMEOUT_SECONDS = 60
 
 
@@ -849,7 +852,7 @@ def _add_to_watchlist(targets: list[tuple[str, str | None]], args: argparse.Name
     codes = [code for code, _ in targets]
     if not codes:
         return
-    note = f"tangulunjin {datetime.now():%Y-%m-%d}"
+    note = f"{AUTO_WATCHLIST_NOTE_PREFIX}{datetime.now():%Y-%m-%d}"
     command = [_tongstock_executable(config), "watchlist", "add", *codes,
                "--group", WATCHLIST_GROUP, "--note", note]
     try:

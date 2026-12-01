@@ -42,6 +42,23 @@ class TopicError(RuntimeError):
     """Raised when the ranking cannot be fetched or parsed into usable topics."""
 
 
+# 榜单条目自带的新闻资讯字段；只保留这几个，避免把上游内部字段透给浏览器。
+_HEADLINE_FIELDS = ("newsId", "title", "summary", "source", "publishTime", "url", "matchReason")
+
+
+def _normalize_headlines(raw: Any) -> list[dict[str, str]]:
+    """Keep well-formed headlines only. A missing/broken list is not an error:
+    the ranking is still usable, but we never invent news that was not returned."""
+    if not isinstance(raw, list):
+        return []
+    out: list[dict[str, str]] = []
+    for item in raw:
+        if not isinstance(item, dict) or not str(item.get("title") or "").strip():
+            continue
+        out.append({field: str(item.get(field) or "").strip() for field in _HEADLINE_FIELDS})
+    return out
+
+
 @dataclass(frozen=True)
 class HotTopic:
     """One entry of the daily ranking."""
@@ -51,6 +68,8 @@ class HotTopic:
     name: str
     mentions: int = 0
     hot_score: float = 0.0
+    # tongstock topic 的 headlines：Web 选题池点选个股时直接展示，无需再拉 news 命令。
+    headlines: tuple[dict[str, str], ...] = ()
 
     def describe(self) -> str:
         return f"#{self.rank} {self.name}({self.code})｜新闻提及 {self.mentions} 次"
@@ -123,6 +142,7 @@ class TopicPicker:
                 name=name,
                 mentions=int(item.get("mentions") or 0),
                 hot_score=float(item.get("hotScore") or 0.0),
+                headlines=tuple(_normalize_headlines(item.get("headlines"))),
             ))
         if not topics:
             raise TopicError(f"{self.executable} topic 榜单里没有可用代码")

@@ -8,7 +8,12 @@
   interface VideoType {id:string; display_name:string; status:string}
   interface Diagnosis {code:string; title:string; summary:string; category:string; retryable:boolean; require_ack:boolean; actions:string[]}
   interface Channel {id:string;label:string;state:string;message:string;checked_at?:string;next_action?:string}
+  interface AccountRecord {name:string;current:boolean;default:boolean;logged_in:string[];total:number}
+  interface AccountList {accounts:AccountRecord[];current:string;default:string}
   interface LoginStatus {state:string;qrcode:string;detail:string;platform:string;account:string}
+  interface Headline {title:string;summary:string;source:string;publish_time:string;url:string;match_reason:string}
+  interface TopicItem {rank:number;code:string;name:string;mentions:number;hot_score:number;published:boolean;runs:number;headlines:Headline[]}
+  interface WatchItem {code:string;name:string;group:string;note:string;added_at:string;auto_added:boolean}
   interface Selectors {
     'meta[name="csrf-token"]': HTMLMetaElement;
     '#type': HTMLSelectElement; '#filter-type':HTMLSelectElement; '#model':HTMLSelectElement;
@@ -17,6 +22,10 @@
     '#detail-template':HTMLTemplateElement; '.publish-form':HTMLFormElement;
     '#channel-list':HTMLDivElement; '#channel-wizard':HTMLDialogElement; '#global-account':HTMLSelectElement;
     '#check-channels':HTMLButtonElement; '#channel-count':HTMLSpanElement;
+    '#add-account':HTMLButtonElement; '#add-account-board':HTMLButtonElement;
+    '#account-dialog':HTMLDialogElement; '#account-form':HTMLFormElement; '#account-name':HTMLInputElement;
+    '#account-list':HTMLDivElement; '#account-summary':HTMLParagraphElement;
+    '#cancel-account':HTMLButtonElement; '#close-account':HTMLButtonElement; '#save-account':HTMLButtonElement;
     '#view-title':HTMLHeadingElement; '#view-subtitle':HTMLParagraphElement; '#view-eyebrow':HTMLParagraphElement;
     '#channels-summary':HTMLParagraphElement; '#wizard-title':HTMLHeadingElement;
     '#wizard-state':HTMLParagraphElement; '#wizard-summary':HTMLParagraphElement;
@@ -27,6 +36,11 @@
     '#notice':HTMLDivElement; '#dialog-notice':HTMLDivElement; '#create-notice':HTMLDivElement;
     '#create-dialog':HTMLDialogElement; '#close-create':HTMLButtonElement;
     '#task-list':HTMLDivElement; '#task-stats':HTMLDivElement;
+    '#topic-list':HTMLDivElement; '#watchlist-list':HTMLDivElement; '#news-list':HTMLDivElement;
+    '#topics-summary':HTMLParagraphElement; '#watchlist-summary':HTMLParagraphElement;
+    '#news-title':HTMLHeadingElement; '#news-summary':HTMLParagraphElement; '#news-add':HTMLButtonElement;
+    '#topic-limit':HTMLSelectElement;
+    '#show-auto':HTMLInputElement; '#refresh-topics':HTMLButtonElement; '#refresh-watchlist':HTMLButtonElement;
     '#task-dialog':HTMLDialogElement; '#task-body':HTMLDivElement; '#close-task':HTMLButtonElement;
     '#dialog-bar-status':HTMLSpanElement;
     '#filter-dialog':HTMLDialogElement; '#open-filters':HTMLButtonElement; '#close-filters':HTMLButtonElement;
@@ -83,13 +97,22 @@
     if (!response.ok) throw new Error(`${result.error?.code || response.status} · ${result.error?.message || "请求失败"}`);
     return result;
   }
+  async function apiDelete<T>(path:string):Promise<T> {
+    const response = await fetch(path, {method:"DELETE", headers:{"Content-Type":"application/json", "X-CSRF-Token":csrf}});
+    const result = await response.json();
+    if (!response.ok) throw new Error(`${result.error?.code || response.status} · ${result.error?.message || "请求失败"}`);
+    return result;
+  }
   const textNode = <K extends keyof HTMLElementTagNameMap>(tag:K, text:string, cls?:string) => { const e = document.createElement(tag); e.textContent = text; if (cls) e.className=cls; return e; };
 
   // ── 工作区导航：一屏一件事，默认落在任务处置 ──────────────────────────
   const viewCopy:Record<string,{eyebrow:string;title:string;sub:string}> = {
     tasks:{eyebrow:"任务工作台",title:"先看结果，再决定下一步",sub:"失败的任务直接给出处置动作；成功任务在这里审阅与发布。"},
-    channels:{eyebrow:"发布准备",title:"渠道就绪，再谈发布",sub:"所有渠道共用一个账号，在顶部切换；未就绪的渠道点开就能按步骤处理。"},
+    topics:{eyebrow:"选题池",title:"先看当日新闻在聊什么，再挑一只",sub:"左侧热门榜点选个股，右侧展示它当日被哪些新闻提到；确认后再加入制作。"},
+    watchlist:{eyebrow:"自选股",title:"最新收进来的股票",sub:"自动回写的条目默认隐藏；点「加入制作」只预填表单，确认后才入队。"},
+    channels:{eyebrow:"发布准备",title:"渠道就绪，再谈发布",sub:"先新增运营账号，再逐账号登录渠道；顶部切换账号，未就绪的渠道点开就能按步骤处理。"},
   };
+  let topicsLoaded = false, watchlistLoaded = false;
   function setView(view:string) {
     for (const section of document.querySelectorAll<HTMLElement>(".view")) section.hidden = section.dataset.view !== view;
     for (const tab of document.querySelectorAll<HTMLButtonElement>(".view-tab")) {
@@ -104,7 +127,128 @@
     if (view !== "tasks" && $("#task-dialog").open) $("#task-dialog").close();
   }
   for (const tab of document.querySelectorAll<HTMLButtonElement>(".view-tab"))
-    tab.onclick = () => setView(tab.dataset.view || "tasks");
+    tab.onclick = () => {
+      const view = tab.dataset.view || "tasks";
+      setView(view);
+      if (view === "topics" && !topicsLoaded) {
+        topicsLoaded = true;
+        loadTopics().catch(e=>notice(message(e)));
+      }
+      if (view === "watchlist" && !watchlistLoaded) {
+        watchlistLoaded = true;
+        loadWatchlist().catch(e=>notice(message(e)));
+      }
+    };
+
+  // ── 选题池：左榜单选个股，右栏展示该股当日资讯；自选单独一屏 ──────────────
+  let topicItems:TopicItem[] = [], watchItems:WatchItem[] = [], selectedCode:string|null = null;
+  function openFromPool(code:string, name:string) {
+    formField($("#create-form"), "stock").value = code;
+    notice("");
+    $("#create-dialog").showModal();
+    const caption = $("#create-dialog").querySelector<HTMLElement>(".dialog-caption");
+    if (caption) caption.textContent = `新建视频 · ${name}(${code})`;
+  }
+  function poolRow(code:string, name:string, detail:string, badge:string, warn:boolean, onSelect?:()=>void) {
+    const row = textNode("div","","topic-row");
+    const cell = textNode("div","","topic-ident");
+    cell.append(textNode("strong",name),textNode("small",`${code} · ${detail}`));
+    row.append(cell);
+    if (badge) { const mark = textNode("span",badge,"topic-badge"); if (warn) mark.dataset.warn="true"; row.append(mark); }
+    const button = textNode("button","加入制作","ghost");
+    button.onclick = (event) => { event.stopPropagation(); openFromPool(code, name); };
+    row.append(button);
+    if (onSelect) {
+      row.classList.add("selectable"); row.tabIndex = 0;
+      row.onclick = onSelect;
+      row.onkeydown = (event) => { if (event.key === "Enter" || event.key === " ") { event.preventDefault(); onSelect(); } };
+    }
+    return row;
+  }
+  function renderNews() {
+    const area = $("#news-list"); area.replaceChildren();
+    const topic = topicItems.find(item => item.code === selectedCode);
+    const add = $("#news-add");
+    add.hidden = !topic;
+    for (const row of document.querySelectorAll<HTMLElement>("#topic-list .topic-row"))
+      row.classList.toggle("selected", !!topic && row.dataset.code === topic.code);
+    if (!topic) {
+      $("#news-title").textContent = "选中个股的资讯记录";
+      $("#news-summary").textContent = "点左侧任一只个股，查看它当日被哪些新闻提到";
+      area.append(textNode("p","点左侧任一只个股，查看它当日被哪些新闻提到。","placeholder"));
+      return;
+    }
+    const headlines = topic.headlines || [];
+    $("#news-title").textContent = `${topic.name || "未命名"}(${topic.code}) 的资讯记录`;
+    $("#news-summary").textContent = `${headlines.length} 条 · 热度 ${topic.hot_score} · 提及 ${topic.mentions} 次`;
+    add.onclick = () => openFromPool(topic.code, topic.name || "未命名");
+    if (!headlines.length) { area.append(textNode("p","这条个股当日没有可展示的资讯记录。","placeholder")); return; }
+    for (const news of headlines) {
+      const card = textNode("article","","news-item");
+      const meta = textNode("div","","news-meta");
+      if (news.source) meta.append(textNode("span",news.source,"news-source"));
+      if (news.publish_time) meta.append(textNode("span",localTime(news.publish_time),"news-time"));
+      if (news.match_reason) meta.append(textNode("span",news.match_reason,"news-reason"));
+      card.append(meta);
+      const heading = textNode("div","","news-heading");
+      if (/^https?:\/\//.test(news.url || "")) {
+        const link = textNode("a",news.title,"news-link");
+        link.href = news.url; link.target = "_blank"; link.rel = "noopener noreferrer";
+        heading.append(link);
+      } else {
+        heading.append(textNode("strong",news.title,"news-title-text"));
+      }
+      card.append(heading);
+      if (news.summary) card.append(textNode("p",news.summary,"news-summary"));
+      area.append(card);
+    }
+  }
+  function renderWatchlist() {
+    const area = $("#watchlist-list"); area.replaceChildren();
+    const showAuto = $("#show-auto").checked;
+    const visible = watchItems.filter(item => showAuto || !item.auto_added);
+    $("#watchlist-summary").textContent = `共 ${watchItems.length} 只 · 显示 ${visible.length} 只 · 分组「${watchItems[0]?.group || "谈股论金"}」`;
+    if (!visible.length) { area.append(textNode("p",watchItems.length ? "当前没有手动加入的自选；勾选「显示自动加入」可看历史条目。" : "自选分组为空。","placeholder")); return; }
+    for (const item of visible) {
+      const added = item.added_at ? localTime(item.added_at).slice(0,16) : "时间未知";
+      const row = poolRow(item.code, item.name || "未命名", added, item.auto_added ? "自动加入" : "人工自选", false);
+      const note = row.querySelector<HTMLElement>(".topic-ident small");
+      if (note && item.note) note.textContent += ` · ${item.note}`;
+      area.append(row);
+    }
+  }
+  async function loadWatchlist(force = false) {
+    const result = await api<{group:string;items:WatchItem[];total:number}>("/api/watchlist"+(force ? "?force=1" : ""));
+    watchItems = result.items || [];
+    renderWatchlist();
+  }
+  async function loadTopics(force = false) {
+    const limit = $("#topic-limit").value;
+    const result = await api<{items:TopicItem[];limit:number}>(`/api/topics?limit=${encodeURIComponent(limit)}`+(force ? "&force=1" : ""));
+    topicItems = result.items || [];
+    if (selectedCode && !topicItems.some(item => item.code === selectedCode)) selectedCode = null;
+    const area = $("#topic-list"); area.replaceChildren();
+    $("#topics-summary").textContent = topicItems.length ? `${topicItems.length} 只 · 热度取自当日标题命中与数据源关联` : "今日榜单暂无条目";
+    if (!topicItems.length) { area.append(textNode("p","榜单为空，请稍后刷新。","placeholder")); renderNews(); return; }
+    if (!selectedCode) selectedCode = topicItems[0].code;
+    for (const topic of topicItems) {
+      const detail = `热度 ${topic.hot_score} · 提及 ${topic.mentions} 次`;
+      const row = poolRow(topic.code, topic.name || "未命名", detail,
+        topic.published ? `已制作 ${topic.runs} 次` : `第 ${topic.rank} 名`, topic.published,
+        () => { selectedCode = topic.code; renderNews(); });
+      row.dataset.code = topic.code;
+      area.append(row);
+    }
+    renderNews();
+  }
+  $("#refresh-topics").onclick = () => loadTopics(true).catch(e=>notice(message(e)));
+  $("#topic-limit").onchange = () => { selectedCode = null; loadTopics().catch(e=>notice(message(e))); };
+  $("#refresh-watchlist").onclick = () => loadWatchlist(true).catch(e=>notice(message(e)));
+  $("#show-auto").onchange = renderWatchlist;
+  $("#create-dialog").addEventListener("close", () => {
+    const caption = $("#create-dialog").querySelector<HTMLElement>(".dialog-caption");
+    if (caption) caption.textContent = "新建视频";
+  });
 
   // ── 弹窗：点遮罩 / Esc / 关闭按钮都能退出；详情内用分页避免长卷 ──────────
   function setPane(pane:string) {
@@ -292,8 +436,9 @@
     catch(e) { $("#model").replaceChildren(new Option("模型清单不可用", "")); notice(message(e)); }
   }
 
-  // ── 渠道：一个统一账号 + 未就绪向导 ────────────────────────────────
+  // ── 渠道：多运营账号 + 未就绪向导 ────────────────────────────────
   let channels:Channel[] = [];
+  let accounts:AccountRecord[] = [];
   const stateNames:Record<string,string> = {ready:"可发布",action_required:"待登录",unknown:"待核对",unchecked:"未检查",unavailable:"未就绪"};
   const accountStorageKey = "stocktalk.account";
   let unifiedAccount = localStorage.getItem(accountStorageKey) || "";
@@ -302,16 +447,86 @@
     const picker = $("#global-account");
     picker.value = unifiedAccount;
     picker.disabled = desktop;
+    $("#add-account").disabled = desktop;
+    $("#add-account-board").disabled = desktop;
     const form = document.querySelector<HTMLFormElement>(".publish-form");
     if (!form) return;
     formField(form,"account").value = unifiedAccount;
     const label = form.querySelector<HTMLElement>(".publish-account");
-    if (label) label.textContent = unifiedAccount || "统一账号";
+    if (label) label.textContent = unifiedAccount || "当前账号";
+  }
+  function openAccountDialog() {
+    ($("#account-name") as HTMLInputElement).value = "";
+    $("#account-dialog").showModal();
+    ($("#account-name") as HTMLInputElement).focus();
+  }
+  function renderAccounts() {
+    const area = $("#account-list");
+    area.replaceChildren();
+    if (!accounts.length) { area.append(textNode("p","还没有运营账号，点「新增账号」创建第一个。","hint")); return; }
+    for (const account of accounts) {
+      const card = textNode("div","","account-card");
+      card.dataset.current = String(account.current);
+      card.append(textNode("strong",account.name));
+      card.append(textNode("span",account.current ? "当前账号" : account.default ? "默认账号" : "运营账号","badge"));
+      card.append(textNode("span",`已登录 ${account.logged_in.length}/${account.total} 个渠道（本地 cookie）`,"account-progress"));
+      if (account.logged_in.length) card.append(textNode("small",account.logged_in.join("、"),"hint"));
+      const actions = textNode("div","","account-actions");
+      if (!account.current && !desktop) {
+        const use = textNode("button","切换到此账号","ghost");
+        use.type = "button";
+        use.onclick = () => switchAccount(account.name);
+        actions.append(use);
+      }
+      if (!account.default && !desktop) {
+        const remove = textNode("button","删除","danger");
+        remove.type = "button";
+        remove.onclick = () => removeAccount(account.name);
+        actions.append(remove);
+      }
+      if (actions.childElementCount) card.append(actions);
+      area.append(card);
+    }
+    const current = accounts.find(a=>a.current);
+    $("#account-summary").textContent = `${accounts.length} 个账号 · 当前 ${current?.name || "—"}；每个账号需要分别登录各渠道`;
+  }
+  async function loadAccounts() {
+    const query = unifiedAccount ? `?account=${encodeURIComponent(unifiedAccount)}` : "";
+    const result = await api<AccountList>("/api/accounts"+query);
+    accounts = result.accounts;
+    renderAccounts();
+  }
+  async function switchAccount(name:string) {
+    unifiedAccount = name;
+    localStorage.setItem(accountStorageKey, name);
+    notice(`已切换到账号 ${name}，渠道状态与发布账号都会跟着切换。`);
+    await loadChannels();
+  }
+  async function addAccount() {
+    const input = $("#account-name");
+    const name = (input.value || "").trim();
+    if (!name) { notice("请输入账号名。","error"); return; }
+    try {
+      const result = await api<{name:string;created:boolean}>("/api/accounts",{name});
+      $("#account-dialog").close();
+      notice(result.created ? `账号 ${result.name} 已新增；现在为该账号逐平台登录。` : `账号 ${result.name} 已存在，已切换到该账号。`);
+      await switchAccount(result.name);
+    } catch(e) { notice(message(e),"error"); }
+  }
+  async function removeAccount(name:string) {
+    if (!window.confirm(`删除账号 ${name} 只会把它移出列表，不会删除 cookie 与发布记录。确认删除？`)) return;
+    try {
+      const fallback = accounts.find(a=>a.default)?.name || "default";
+      await apiDelete<{name:string;deleted:boolean}>(`/api/accounts/${encodeURIComponent(name)}`);
+      if (unifiedAccount === name) { unifiedAccount = fallback; localStorage.setItem(accountStorageKey, fallback); }
+      notice(`账号 ${name} 已移出列表。`);
+      await loadChannels();
+    } catch(e) { notice(message(e),"error"); }
   }
   function openWizard(channel:Channel) {
     wizardChannel = channel;
     $("#wizard-title").textContent = channel.label;
-    $("#wizard-state").textContent = `${stateNames[channel.state] || channel.state} · 统一账号 ${unifiedAccount}`;
+    $("#wizard-state").textContent = `${stateNames[channel.state] || channel.state} · 账号 ${unifiedAccount}`;
     $("#wizard-state").dataset.state = channel.state;
     $("#wizard-summary").textContent = channel.next_action || channel.message;
     // 服务端缺 SAU 时登录按钮发不了，禁用并让摘要说明原因。
@@ -342,16 +557,12 @@
     localStorage.setItem(accountStorageKey, unifiedAccount);
     const picker = $("#global-account");
     picker.replaceChildren(...result.accounts.map(name=>new Option(name,name)));
-    picker.onchange = () => {
-      unifiedAccount = picker.value;
-      localStorage.setItem(accountStorageKey, unifiedAccount);
-      notice(`已切换统一账号 ${unifiedAccount}，所有渠道与发布都用这个账号。`);
-      loadChannels().catch(e=>notice(message(e)));
-    };
+    picker.onchange = () => { switchAccount(picker.value).catch(e=>notice(message(e))); };
     syncAccountFields();
+    loadAccounts().catch(e=>notice(message(e)));
     const area = $("#channel-list"); area.replaceChildren();
     const ready = channels.filter(c=>c.state==="ready").length;
-    $("#channels-summary").textContent = `已就绪 ${ready}/${channels.length} 个渠道 · 统一账号 ${unifiedAccount}；点卡片查看登录步骤`;
+    $("#channels-summary").textContent = `已就绪 ${ready}/${channels.length} 个渠道 · 当前账号 ${unifiedAccount}；点卡片查看登录步骤`;
     const count = $("#channel-count"); count.textContent = String(ready); count.hidden = false;
     if (!result.tool_ready) area.append(textNode("p","发布工具未就绪：服务端缺少 SAU，网页无法发起登录与检查；由部署管理员在服务端安装后回到本页复核。","hint"));
     for (const channel of channels) {
@@ -605,6 +816,10 @@
   $("#filter-form").onsubmit=e=>{e.preventDefault();$("#quick-search").value=formField($("#filter-form"),"stock").value;offset=0;updateFilterDot();list().catch(e=>notice(message(e)));$("#filter-dialog").close();};
   $("#refresh").onclick=()=>Promise.all([list(),loadChannels(),$("#task-dialog").open&&selected?open(selected):Promise.resolve()]).catch(e=>notice(message(e)));
   $("#check-channels").onclick=()=>checkChannels().catch(e=>notice(message(e)));
+  for (const id of ["#add-account","#add-account-board"] as const) $(id).onclick=openAccountDialog;
+  $("#cancel-account").onclick=()=>$("#account-dialog").close();
+  $("#close-account").onclick=()=>$("#account-dialog").close();
+  $("#account-form").onsubmit=(event)=>{event.preventDefault();addAccount().catch(e=>notice(message(e)));};
   $("#previous").onclick=()=>{offset=Math.max(0,offset-20);list().catch(e=>notice(message(e)));};
   $("#next").onclick=()=>{offset+=20;list().catch(e=>notice(message(e)));};
   setView("tasks");
