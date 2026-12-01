@@ -24,6 +24,7 @@ uv pip install --python .venv/bin/python -e '.[web,dev]'
 |---|---|---|
 | `ONEAPI_API_KEY` | 必填 | 对话 / TTS / 封面底图共用；缺失时容器仍 healthy，只有 `/api/models` 等接口报配置错误 |
 | `STOCKTALK_PUBLIC_ORIGIN` | 推荐 | 必须与浏览器地址栏**完全一致**的 https 源，例如 `https://stock-video.wnbgj.com`（不带尾斜杠、不带路径）；配错会让 POST 返回 403 |
+| `STOCKTALK_BROWSER_PATH` | 容器默认 `/usr/bin/chromium` | 降权前把外置 SAU `conf.py` 的 `LOCAL_CHROME_PATH` 配为该路径并保留文件权限/属主；挂载须可写，避免视频号默认寻找未安装的 Google Chrome |
 | `DASHSCOPE_API_KEY` | 可选 | 仅 `cover.ai.provider` 回滚到 `bailian-cli` 时需要；oneapi 封面不需要 |
 | 对外端口 | 8765 | 容器内 nginx → 应用固定 `127.0.0.1:8766`，不要改 |
 | 数据卷 | `/data` | 任务库、运行配置与视频产物；启动时只修正顶层目录属主 |
@@ -35,6 +36,17 @@ docker run -d --name stock-video -p 8765:8765 \
   -e STOCKTALK_PUBLIC_ORIGIN=https://stock-video.wnbgj.com \
   -v stock-video-data:/data sjzsdu/stock-video:latest
 ```
+
+部署后以应用用户验证浏览器（以下 SAU 路径应与配置一致）：
+
+```bash
+docker compose exec -T --user 10001:10001 \
+  -e HOME=/data -e XDG_CONFIG_HOME=/data/.config -e XDG_CACHE_HOME=/data/.cache \
+  stock-video /opt/sau/.venv/bin/python /app/runtime/sau_browser.py check \
+  --sau-dir /opt/sau --browser-path /usr/bin/chromium
+```
+
+检查只打开 `about:blank` 并截图，不读取账号 cookie；分别验证 Patchright 下载版、Patchright 系统 Chromium 和 Playwright 系统 Chromium。任一失败返回非零退出码，stderr 保留完整启动错误。成功仅代表浏览器运行条件满足，各渠道仍需扫码与探活验收。容器启动会确保应用的 HOME、XDG 配置/缓存目录可写；浏览器故障在发布预检中返回 `RUNTIME_ERROR`，渠道显示待核对，不会直接认定登录失效。
 
 可选桌面查看器：`uv pip install --python .venv/bin/python -e '.[desktop]'`，然后 `.venv/bin/tangulunjin-desktop --url http://127.0.0.1:8765`。服务独立运行，关闭窗口不停止任务。首版桌面只查看同一任务、下载成片和读发布报告，生成/预检/发布从 Web 发起。已验证目标为 macOS；Windows/Linux 分发及签名未验证。
 

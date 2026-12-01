@@ -28,6 +28,11 @@ import threading
 import time
 from typing import Any
 
+# The SAU venv does not install stocktalk. The bridge ships beside the app's
+# source tree, and this shared helper has no third-party imports.
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+from stocktalk.modules.publish_diagnostics import diagnostic_summary
+
 # 在 redirect_stdout 之前捕获，保证事件始终写到真正的 stdout。
 EVENT_STREAM = sys.stdout
 _EVENT_LOCK = threading.Lock()
@@ -57,7 +62,7 @@ def emit(event: str, **payload: Any) -> None:
 
 def _detail(value: Any, fallback: str) -> str:
     text = str(value or "").strip()
-    return (text or fallback)[:_MAX_DETAIL]
+    return diagnostic_summary(text or fallback, _MAX_DETAIL)
 
 
 def qrcode_callback(payload: dict) -> None:

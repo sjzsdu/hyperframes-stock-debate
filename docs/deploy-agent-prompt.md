@@ -90,6 +90,14 @@ volumes:
 1. `curl -s http://127.0.0.1:8765/health` → `{"status":"ok",...}`
 2. 容器内 SAU 可达：`docker compose exec stock-video /opt/sau/.venv/bin/sau --help`
 3. `curl -s http://127.0.0.1:8765/api/publish/status` → `tool_ready: true`（false = 挂载路径或配置写错，检查 `sau_dir`/`sau_executable` 是否为容器内绝对路径）
+   `tool_ready` 只验证 CLI 可达，**还须执行浏览器冒烟**：
+   ```bash
+   docker compose exec -T --user 10001:10001 \
+     -e HOME=/data -e XDG_CONFIG_HOME=/data/.config -e XDG_CACHE_HOME=/data/.cache \
+     stock-video /opt/sau/.venv/bin/python /app/runtime/sau_browser.py check \
+     --sau-dir /opt/sau --browser-path /usr/bin/chromium
+   ```
+   三组 `ok:true` 才算运行环境通过；失败保留完整 stderr。此检查不读取 cookie，也不访问第三方平台。
 4. 浏览器打开 `STOCKTALK_PUBLIC_ORIGIN`，确认 `/api/models` 有对话模型可选
 5. 建一条测试任务走通生成（生成不需要 SAU）；`POST /api/preflight` 探活各渠道
 6. `curl -s http://127.0.0.1:8765/api/topics` 应返回非空 `items`；若 503 `TONGSTOCK_UNAVAILABLE`
@@ -164,24 +172,19 @@ volumes:
   `uploader/tencent_uploader/main.py` 的 `_build_launch_kwargs` 在 `LOCAL_CHROME_PATH` 为空时用
   `channel="chrome"`，要求 `/opt/google/chrome/chrome`；主镜像只装 Debian 的 `/usr/bin/chromium`，
   于是报 `BrowserType.launch: Chromium distribution 'chrome' is not found at /opt/google/chrome/chrome`。
-  改成 `channel="chromium"` 即可——抖音登录/上传、快手全链路都是这么写的，容器内已实测可用
-  （`patchright` + `channel="chromium"` 能正常打开 creator.douyin.com）。改一处
-  `_build_launch_kwargs` 会同时修好登录、keepalive 与上传三处调用。同样属于「重新导出 SAU 后要重做」：
+  新版主镜像启动时使用受支持的 `conf.py:LOCAL_CHROME_PATH` 指向系统 Chromium，
+  同时覆盖视频号登录、keepalive 与上传，无须修改 uploader 源码。
+  对已有运行环境，也可以在部署该版本代码后以容器 root 执行以下幂等配置；挂载须可写，脚本保留 conf.py 的权限和属主：
   ```bash
-  docker compose exec -T stock-video /opt/venv/bin/python - <<'PY'
-  from pathlib import Path
-  p = Path('/opt/sau/uploader/tencent_uploader/main.py')
-  s = p.read_text(encoding='utf-8')
-  old = 'launch_kwargs["channel"] = "chrome"'
-  new = 'launch_kwargs["channel"] = "chromium"'
-  if new in s:
-      print('already patched')
-  else:
-      assert s.count(old) == 1, f'预期 1 处，实际 {s.count(old)} 处'
-      p.write_text(s.replace(old, new), encoding='utf-8')
-      print('patched')
-  PY
+  docker compose exec -T --user 0:0 stock-video \
+    /opt/venv/bin/python /app/runtime/sau_browser.py configure \
+    --sau-dir /opt/sau --browser-path /usr/bin/chromium
   ```
+  配置块标记为 `BEGIN/END STOCKTALK BROWSER CONFIG`，保留原配置与所有 cookie。
+  回退时移除该块可恢复原浏览器选择；不必替换 SAU 账号目录。
+  主镜像还会固定应用 HOME/XDG 配置/缓存目录并修复 Chromium 专用子目录属主。
+  这用于防止 root 调试留下不可写目录；并不代表所有 SIGTRAP 都由权限引起。
+  浏览器启动失败现在会保留关键 stderr/退出信号；按第四步检查取得生产日志后才能确定具体原因。
 - **快手：二维码出来了，扫码后却「没啥用」（2026-12-01 实测）**：网页只显示一张静态二维码，
   扫码后的页面状态（「已扫描，请在手机上确认」/ 风控滑块 / 短信验证）宿主完全看不到；而且
   `ks_setup` 内部调 `get_ks_cookie` 时不传 `max_checks`，默认 `100×3s=300s`，正好等于

@@ -896,6 +896,25 @@ def test_bilibili_status_points_to_web_scan_not_terminal(app):
     assert "无需打开终端" in item["next_action"]
 
 
+def test_browser_crash_preflight_does_not_request_relogin(app):
+    class BrokenBrowser(DemoPublisher):
+        def check_platforms(self, platforms):
+            return {p: {'ok': False, 'runtime_error': True, 'timed_out': False,
+                        'detail': 'BrowserType.launch: SIGTRAP'} for p in platforms}
+
+    local = create_app({}, root=app.extensions['store'].root, publisher_factory=BrokenBrowser)
+    client, headers = browser(local)
+    preflight = client.post('/api/preflight', base_url=ORIGIN, headers=headers,
+                            json={'platforms': ['kuaishou']})
+    assert preflight.json['platforms']['kuaishou']['code'] == 'RUNTIME_ERROR'
+    assert '需要登录' not in preflight.json['platforms']['kuaishou']['message']
+    data = client.get('/api/publish/status', base_url=ORIGIN).json
+    item = next(p for p in data['platforms'] if p['id'] == 'kuaishou')
+    assert item['state'] == 'unknown'
+    assert '运行环境' in item['next_action']
+    assert 'SIGTRAP' in item['message']
+
+
 def app_with_cookies(tmp_path, accounts):
     """隔离的 cookie 目录：所有渠道都登录了 accounts 里的账号。"""
     config = load_config()
