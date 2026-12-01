@@ -1374,6 +1374,22 @@ def test_check_marks_a_double_timeout_as_unknown_rather_than_dead(tmp_path: Path
     assert "不等于失效" in results["kuaishou"]["detail"]
 
 
+def test_check_browser_crash_is_runtime_failure_not_expired_cookie(tmp_path: Path) -> None:
+    def runner(command, cwd):
+        return FakeCompleted(1, stderr=(
+            'TargetClosedError: BrowserType.launch: browser closed\n'
+            '<launching> chrome ' + '--flag ' * 200 + '\n'
+            '[pid=311][err] chrome_crashpad_handler: --database is required\n'
+            '[pid=311] <process did exit: exitCode=null, signal=SIGTRAP>\n'
+            + 'cleanup\n' * 80))
+
+    result = _keepalive_publisher(tmp_path, runner).check_platforms(['kuaishou'])['kuaishou']
+    assert result['runtime_error'] is True
+    assert not result['ok'] and not result['timed_out']
+    assert '--database is required' in result['detail']
+    assert 'SIGTRAP' in result['detail']
+
+
 def test_keepalive_uses_its_own_budget_and_restores_the_upload_one(tmp_path: Path) -> None:
     seen: dict[str, float] = {}
 

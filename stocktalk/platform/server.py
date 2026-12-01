@@ -777,6 +777,8 @@ def create_app(config=None, *, root=Path(".platform"), origin="http://127.0.0.1:
             result = probe.get(platform) or {}
             if not tool_ready:
                 state, message = "unavailable", "发布工具未安装，请在服务主机配置外置 SAU"
+            elif result.get("runtime_error"):
+                state, message = "unknown", "浏览器运行环境异常，登录状态未知"
             elif result.get("timed_out"):
                 state, message = "unknown", "探活超时（不等于失效），请重试"
             elif result.get("ok"):
@@ -793,6 +795,8 @@ def create_app(config=None, *, root=Path(".platform"), origin="http://127.0.0.1:
                 "unchecked": "点「检查登录状态」做一次探活",
                 "ready": "无需操作，可以发布",
             }[state]
+            if result.get("runtime_error"):
+                next_action = "请先修复服务主机的浏览器运行环境，再检查登录状态；当前无法判定 cookie 是否失效"
             if platform == "bilibili" and state == "action_required":
                 # B站由服务主机用伪终端驱动 biliup，二维码回传网页；不要再提示去开终端。
                 next_action = ("点「开始登录」，网页会显示 B站二维码；用 B站 App 扫码并在手机上确认，"
@@ -840,10 +844,18 @@ def create_app(config=None, *, root=Path(".platform"), origin="http://127.0.0.1:
         for platform, result in checks.items():
             probe[platform] = {**result, "checked_at": stamp}
         app.extensions["probe_checked_at"] = stamp
-        return jsonify(tool_ready=True, account=account,
-                       platforms={p: {"ok": bool(r["ok"]), "code": "READY" if r["ok"] else "LOCAL_ACTION_REQUIRED",
-                                      "message": "可发布" if r["ok"] else "需要登录：点开渠道卡片，用「开始登录」在弹出的二维码窗口完成扫码"}
-                                  for p, r in checks.items()})
+        reports = {}
+        for platform, result in checks.items():
+            if result["ok"]:
+                code, message = "READY", "可发布"
+            elif result.get("runtime_error"):
+                code, message = "RUNTIME_ERROR", "浏览器运行环境异常，请修复后复核，登录状态未知"
+            elif result.get("timed_out"):
+                code, message = "STATUS_UNKNOWN", "探活超时，登录状态未知，请重试"
+            else:
+                code, message = "LOCAL_ACTION_REQUIRED", "需要登录：点开渠道卡片，用「开始登录」在弹出的二维码窗口完成扫码"
+            reports[platform] = {"ok": bool(result["ok"]), "code": code, "message": message}
+        return jsonify(tool_ready=True, account=account, platforms=reports)
 
     def _login_runtime(publisher, sau):
         """从 publish.sau_dir/sau_executable 推出桥脚本与 SAU venv 的 python。"""

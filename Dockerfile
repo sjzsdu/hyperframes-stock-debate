@@ -95,6 +95,8 @@ ENV PYTHONUNBUFFERED=1 \
     NPM_CONFIG_CACHE=/data/.npm \
     npm_config_update_notifier=false \
     XDG_CACHE_HOME=/data/.cache \
+    XDG_CONFIG_HOME=/data/.config \
+    STOCKTALK_BROWSER_PATH=/usr/bin/chromium \
     HYPERFRAMES_BROWSER_PATH=/usr/bin/chromium
 
 # 构建期真实验证：版本/可执行性缺一即构建失败（不做 docker build 之外的运行时下载）。

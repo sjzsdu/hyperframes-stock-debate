@@ -24,6 +24,13 @@ fi
 install -d -m 0750 "${DATA_DIR}" "${DATA_DIR}/platform" "${DATA_DIR}/output"
 chown "${APP_UID}:${APP_GID}" "${DATA_DIR}" "${DATA_DIR}/platform" "${DATA_DIR}/output" 2>/dev/null || true
 chmod 0750 "${DATA_DIR}" "${DATA_DIR}/platform" "${DATA_DIR}/output"
+# Chromium's crash reporter also writes below XDG_CONFIG_HOME. A writable
+# /data alone is insufficient after a root docker-exec created these children.
+for browser_dir in "${DATA_DIR}/.config" "${DATA_DIR}/.cache" \
+    "${DATA_DIR}/.config/chromium" "${DATA_DIR}/.cache/chromium"; do
+    install -d -o "${APP_UID}" -g "${APP_GID}" -m 0700 "${browser_dir}"
+done
+chown -R "${APP_UID}:${APP_GID}" "${DATA_DIR}/.config/chromium" "${DATA_DIR}/.cache/chromium"
 log "已修正数据目录顶层属主（非递归）：${DATA_DIR} /platform /output"
 # tongstock 库目录同理：曾以 root `docker exec` 跑过 tongstock 时，/data/.tongstock 及其
 # 下属文件会变 root 属主，应用（uid 10001）打不开、写不了 SQLite 的 -wal/-shm，
@@ -53,6 +60,15 @@ PY
 chown "${APP_UID}:${APP_GID}" "${RUNTIME_CONFIG}"
 chmod 0640 "${RUNTIME_CONFIG}"
 
+# Configure SAU through its supported conf.py setting; no uploader source patch
+# is needed. Keep generation available if an external SAU mount is absent/RO.
+if [[ -n "${STOCKTALK_BROWSER_PATH:-}" ]]; then
+    if ! /opt/venv/bin/python /app/runtime/sau_browser.py configure \
+        --config "${RUNTIME_CONFIG}" --browser-path "${STOCKTALK_BROWSER_PATH}"; then
+        log "SAU 浏览器配置失败：请检查 sau_dir 挂载与 conf.py 写权限；生成服务继续启动。"
+    fi
+fi
+
 # 渲染代理配置：只替换 PUBLIC_ORIGIN_RULE，其余 nginx 变量保持原样。
 # STOCKTALK_PUBLIC_ORIGIN 可选：未设置（或格式非法）时不插入白名单行，
 # 避免空值被渲染成与「无 Origin」分支重复的 `if ($http_origin = "")`。
@@ -79,7 +95,8 @@ NGINX_PID=$!
 # gosu 会把 HOME 重置成 useradd 的家目录（/home/stocktalk），覆盖镜像的 ENV HOME=/data；
 # 不钉回去的话 tongstock 会在 /home/stocktalk/.tongstock 另建一个空库，选题池永远
 # insufficient_data（2026-12-01 实锤）。显式 HOME 指向数据卷，保证库落在 /data 持久化。
-gosu "${APP_UID}:${APP_GID}" env HOME="${DATA_DIR}" tangulunjin-web \
+gosu "${APP_UID}:${APP_GID}" env HOME="${DATA_DIR}" \
+    XDG_CONFIG_HOME="${DATA_DIR}/.config" XDG_CACHE_HOME="${DATA_DIR}/.cache" tangulunjin-web \
     --config "${RUNTIME_CONFIG}" \
     --data-dir "${DATA_DIR}/platform" \
     --port "${INTERNAL_PORT}" &

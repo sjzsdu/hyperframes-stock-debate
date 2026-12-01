@@ -41,6 +41,7 @@ from pathlib import Path
 from typing import Any
 
 from stocktalk.modules.numbers import has_digit, to_display
+from stocktalk.modules.publish_diagnostics import browser_runtime_failed, diagnostic_summary
 
 
 def _now_iso() -> str:
@@ -1028,11 +1029,15 @@ class SauPublisher:
                             "detail": f"探活超时（{self.check_timeout:g}s × {attempts} 次都没返回）"
                                       " —— 状态未知，不等于失效"}
                 except (OSError, subprocess.SubprocessError) as exc:
-                    return {"ok": False, "timed_out": False, "detail": str(exc)}
+                    return {"ok": False, "timed_out": False, "runtime_error": True,
+                            "detail": diagnostic_summary(str(exc))}
                 ok = completed.returncode == 0
                 detail = ((completed.stdout or "") + (completed.stderr or "")).strip()
+                runtime_error = not ok and browser_runtime_failed(detail)
                 return {"ok": ok, "timed_out": False,
-                        "detail": detail[-300:] or ("ok" if ok else "check failed")}
+                        "runtime_error": runtime_error,
+                        "detail": (diagnostic_summary(detail) if runtime_error else detail[-300:])
+                                  or ("ok" if ok else "check failed")}
             return {"ok": False, "timed_out": True, "detail": "探活超时 —— 状态未知"}
         finally:
             self.timeout = saved

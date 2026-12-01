@@ -25,6 +25,20 @@ def load_bridge():
     return module
 
 
+def test_launch_error_keeps_stderr_instead_of_chromium_flags():
+    module = load_bridge()
+    error = ('TargetClosedError: BrowserType.launch: browser closed\nBrowser logs:\n'
+             '<launching> /opt/sau/chrome ' + '--long-browser-flag ' * 100 + '\n'
+             '[pid=311][err] chrome_crashpad_handler: --database is required\n'
+             '[pid=311] <process did exit: exitCode=null, signal=SIGTRAP>\n'
+             'Call log:\n' + '  - cleanup temporary directory\n' * 30)
+    detail = module._detail(error, '登录进程异常')
+    assert '--database is required' in detail
+    assert 'SIGTRAP' in detail
+    assert '--long-browser-flag' not in detail
+    assert len(detail) <= 600
+
+
 def test_qrcode_callback_emits_single_json_line():
     module = load_bridge()
     stream = io.StringIO()
