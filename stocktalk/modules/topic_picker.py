@@ -44,6 +44,40 @@ class TopicError(RuntimeError):
 
 # 榜单条目自带的新闻资讯字段；只保留这几个，避免把上游内部字段透给浏览器。
 _HEADLINE_FIELDS = ("newsId", "title", "summary", "source", "publishTime", "url", "matchReason")
+# tongstock topic 的一致性模式；留空表示沿用 CLI 默认 require_fresh，不额外下发参数。
+CONSISTENCY_MODES = frozenset({"require_fresh", "allow_stale", "cache_only"})
+
+
+def _topic_unavailable_message(executable: str, payload: Mapping[str, Any]) -> str:
+    """Turn tongstock's own diagnosis into an actionable error.
+
+    An empty ranking is NOT "there was no news today": tongstock reports
+    ``insufficient_data`` when its news DB has no rows for the date and
+    ``stale`` when sources failed. Guessing the reason here misleads the
+    operator (notably in a container with an empty /data volume).
+    """
+    status = str(payload.get("status") or "unknown")
+    parts = [f"{executable} topic 没有可用榜单（status={status!r}，"
+             f"date={payload.get('date')!r}，syncedCount={payload.get('syncedCount')!r}）。"]
+    message = str(payload.get("message") or "").strip()
+    if message:
+        parts.append(f"tongstock 说明：{message}。")
+    degraded = payload.get("degraded")
+    failed: list[str] = []
+    if isinstance(degraded, list):
+        failed = [str(item.get("source") or "").strip() for item in degraded
+                  if isinstance(item, dict)]
+        failed = [name for name in failed if name]
+    if failed:
+        parts.append(f"不可用数据源：{'、'.join(failed[:6])}。")
+    if status == "insufficient_data":
+        parts.append("新闻库里没有该日期的数据，不是「今天没新闻」：检查 "
+                     "~/.tongstock/cache 是否已同步；容器部署需挂载宿主 tongstock 数据目录，"
+                     "或让容器能访问新闻源后执行 tongstock topic --refresh。")
+    elif status == "stale":
+        parts.append("数据源部分失败且库内无存量数据，请检查网络后重试。")
+    parts.append("按数据真源约束，不会用空榜单或推测数据代替。")
+    return "".join(parts)
 
 
 def _normalize_headlines(raw: Any) -> list[dict[str, str]]:
@@ -90,6 +124,11 @@ class TopicPicker:
         self.executable = str(topics_cfg.get("executable") or executable)
         self.timeout = float(topics_cfg.get("timeout_seconds", 120))
         self.max_runs = max(1, int(topics_cfg.get("max_runs_per_topic", MAX_RUNS_PER_TOPIC)))
+        # 容器只读挂载宿主新闻库时用 cache_only；留空则完全沿用 tongstock 默认行为。
+        consistency = str(topics_cfg.get("consistency") or "").strip()
+        if consistency and consistency not in CONSISTENCY_MODES:
+            raise ValueError(f"topics.consistency 只支持 {'/'.join(sorted(CONSISTENCY_MODES))}")
+        self.consistency = consistency
         output_dir = Path((self.config.get("output", {}) or {}).get("dir", "output"))
         rotation_file = str(topics_cfg.get("rotation_file")
                             or publish.get("rotation_file") or DEFAULT_ROTATION_FILENAME)
@@ -110,6 +149,8 @@ class TopicPicker:
         command = [self.executable, "topic", "--json", "-n", str(max(1, top))]
         if date:
             command.insert(2, date)
+        if self.consistency:
+            command += ["--consistency", self.consistency]
         try:
             completed = self._runner(command, Path.cwd())
         except FileNotFoundError as exc:
@@ -126,8 +167,7 @@ class TopicPicker:
 
         items = payload.get("items")
         if not isinstance(items, list) or not items:
-            raise TopicError(f"{self.executable} topic 榜单为空（status={payload.get('status')!r}），"
-                             f"可能当天还没有抓取到新闻。")
+            raise TopicError(_topic_unavailable_message(self.executable, payload))
         topics: list[HotTopic] = []
         for index, item in enumerate(items, 1):
             if not isinstance(item, dict):
@@ -176,7 +216,8 @@ class TopicPicker:
     def record(self, topic: HotTopic, ok: bool) -> dict[str, Any]:
         """Mark a run: published (stop offering it) or one more failed attempt."""
         used = self.ledger()
-        record = used.get(topic.code) if isinstance(used.get(topic.code), dict) else {}
+        existing = used.get(topic.code)
+        record: dict[str, Any] = dict(existing) if isinstance(existing, dict) else {}
         stamp = self._clock().isoformat(timespec="seconds")
         record = {
             "name": topic.name or record.get("name") or "",

@@ -108,8 +108,42 @@ def test_topics_passes_the_top_n_flag(tmp_path: Path) -> None:
 def test_topics_raises_when_ranking_is_empty(tmp_path: Path) -> None:
     picker = _picker(tmp_path, _ranking_runner({"status": "empty", "items": []}))
 
-    with pytest.raises(TopicError, match="榜单为空"):
+    with pytest.raises(TopicError, match="没有可用榜单"):
         picker.topics()
+
+
+def test_topics_error_carries_tongstock_diagnosis(tmp_path: Path) -> None:
+    """空榜单必须透传 tongstock 自己的诊断，不能猜成「今天没新闻」。"""
+    payload = {"date": "2026-12-01", "status": "insufficient_data", "items": [],
+               "syncedCount": 0, "message": "该日期无新闻",
+               "degraded": [{"source": "财联社", "error": "timeout"}]}
+    picker = _picker(tmp_path, _ranking_runner(payload))
+
+    with pytest.raises(TopicError) as caught:
+        picker.topics()
+
+    text = str(caught.value)
+    assert "insufficient_data" in text and "syncedCount=0" in text
+    assert "该日期无新闻" in text and "财联社" in text
+    assert "新闻库里没有该日期的数据" in text
+    assert "挂载宿主" in text
+    assert "可能当天还没有抓取到新闻" not in text
+
+
+def test_topics_forwards_consistency_only_when_configured(tmp_path: Path) -> None:
+    """默认不改 CLI 行为；容器只读挂载宿主新闻库时才显式下发 --consistency。"""
+    seen: list[list[str]] = []
+
+    def runner(command: list[str], cwd: Path) -> FakeCompleted:
+        seen.append(list(command))
+        return FakeCompleted(stdout=json.dumps(RANKING, ensure_ascii=False))
+
+    _picker(tmp_path, runner).topics()
+    assert not any("--consistency" in command for command in seen)
+    _picker(tmp_path, runner, consistency="cache_only").topics()
+    assert seen[-1][seen[-1].index("--consistency") + 1] == "cache_only"
+    with pytest.raises(ValueError, match="topics.consistency"):
+        _picker(tmp_path, runner, consistency="make_believe")
 
 
 def test_topics_raises_when_output_is_not_json(tmp_path: Path) -> None:

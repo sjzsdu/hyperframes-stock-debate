@@ -9,3 +9,9 @@ dialogue:
 #   account: default                      # 默认运营账号；其他账号在 Web 页新增
 #   sau_dir: /absolute/path/to/sau
 #   sau_executable: /absolute/path/to/sau/.venv/bin/sau
+# topics:
+#   executable: /absolute/path/to/tongstock   # 容器内固定为 /usr/local/bin/tongstock，可省略
+#   # 镜像只带 CLI 二进制，不带新闻库。容器内 HOME=/data，数据在 /data/.tongstock。
+#   # 空卷时 topic 会返回 insufficient_data（选题池 503）。要么让容器能访问新闻源
+#   # 自动同步，要么把宿主 ~/.tongstock 只读挂载到 /data/.tongstock 并设 cache_only。
+#   consistency: cache_only
