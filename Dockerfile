@@ -16,8 +16,10 @@
 #     外部 8765 的 Host/Origin 归一到应用期望的 loopback 形式，不关闭 CSRF。
 #   * 配置读 /app/config.platform.yaml，运行数据落 /data；凭据只从进程环境注入。
 #   * tongstock 只 COPY 二进制：新闻库在 HOME=/data 下的 .tongstock/cache。空卷时
-#     /api/topics 会返回 insufficient_data（503），部署需挂载宿主 ~/.tongstock 或让
-#     容器能访问新闻源；详见 docs/deploy-agent-prompt.md 第三步。
+#     /api/topics 会返回 insufficient_data（503）：先初始化（stockinfo sync 灌名录 →
+#     news fetch --global → news reindex）或挂载宿主 ~/.tongstock；详见 docs/deploy-agent-prompt.md
+#     第三步与验收第 6 条。应用进程的 HOME 由入口脚本显式钉回 /data——gosu 会把它
+#     重置成 useradd 家目录，tongstock 会在 /home/stocktalk/.tongstock 另建空库。
 
 ARG PYTHON_IMAGE=python:3.12-slim-bookworm
 ARG NODE_IMAGE=node:22-bookworm

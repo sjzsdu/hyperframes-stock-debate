@@ -25,6 +25,12 @@ install -d -m 0750 "${DATA_DIR}" "${DATA_DIR}/platform" "${DATA_DIR}/output"
 chown "${APP_UID}:${APP_GID}" "${DATA_DIR}" "${DATA_DIR}/platform" "${DATA_DIR}/output" 2>/dev/null || true
 chmod 0750 "${DATA_DIR}" "${DATA_DIR}/platform" "${DATA_DIR}/output"
 log "已修正数据目录顶层属主（非递归）：${DATA_DIR} /platform /output"
+# tongstock 库目录同理：曾以 root `docker exec` 跑过 tongstock 时，/data/.tongstock 及其
+# 下属文件会变 root 属主，应用（uid 10001）打不开、写不了 SQLite 的 -wal/-shm，
+# 选题池同样报 insufficient_data。只修目录层，库文件属主交由使用方自行保证；
+# 只读挂载宿主库时 chown 失败属预期，|| true 兜底。
+install -d -m 0755 "${DATA_DIR}/.tongstock/cache" 2>/dev/null || true
+chown "${APP_UID}:${APP_GID}" "${DATA_DIR}/.tongstock" "${DATA_DIR}/.tongstock/cache" 2>/dev/null || true
 if ! gosu "${APP_UID}:${APP_GID}" test -w "${DATA_DIR}"; then
     log "数据目录不可写: ${DATA_DIR}（检查卷挂载权限）"
     exit 1
@@ -70,7 +76,10 @@ nginx -t
 # nginx 对外监听 0.0.0.0:8765 并归一 Host/Origin（见 nginx.conf.template）。
 nginx -g 'daemon off;' &
 NGINX_PID=$!
-gosu "${APP_UID}:${APP_GID}" tangulunjin-web \
+# gosu 会把 HOME 重置成 useradd 的家目录（/home/stocktalk），覆盖镜像的 ENV HOME=/data；
+# 不钉回去的话 tongstock 会在 /home/stocktalk/.tongstock 另建一个空库，选题池永远
+# insufficient_data（2026-12-01 实锤）。显式 HOME 指向数据卷，保证库落在 /data 持久化。
+gosu "${APP_UID}:${APP_GID}" env HOME="${DATA_DIR}" tangulunjin-web \
     --config "${RUNTIME_CONFIG}" \
     --data-dir "${DATA_DIR}/platform" \
     --port "${INTERNAL_PORT}" &

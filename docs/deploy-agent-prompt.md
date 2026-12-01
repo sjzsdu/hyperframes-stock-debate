@@ -93,31 +93,87 @@ volumes:
 4. 浏览器打开 `STOCKTALK_PUBLIC_ORIGIN`，确认 `/api/models` 有对话模型可选
 5. 建一条测试任务走通生成（生成不需要 SAU）；`POST /api/preflight` 探活各渠道
 6. `curl -s http://127.0.0.1:8765/api/topics` 应返回非空 `items`；若 503 `TONGSTOCK_UNAVAILABLE`
-   且带 `status='insufficient_data'`，说明容器内 `/data/.tongstock` 没有该日期的新闻数据
-   （不是「今天没新闻」）：让容器联网后执行 `docker compose exec stock-video tongstock topic --refresh`，
-   或按第三步只读挂载宿主库并配 `topics.consistency: cache_only`。
+   且带 `status='insufficient_data'`，说明容器内 tongstock 库缺数据或关联（**不是「今天没新闻」**）。
+   空卷首次初始化必须按顺序执行（缺名录时 reindex 会报「实体识别器未初始化」，
+   单跑 `topic --refresh` 救不回来，2026-12-01 实测）：
+   `docker compose exec stock-video tongstock stockinfo sync --force`  # 灌股票名录，逐只拉行情，全市场约 1-2 小时
+   `docker compose exec stock-video tongstock news fetch --global`     # 抓全局快讯入库
+   `docker compose exec stock-video tongstock news reindex`            # 重建新闻-股票关联
+   然后重试 `/api/topics`；自选分组同样首次为空，需从宿主库导出 `watchlist` 表导入
+   `/data/.tongstock/cache/tongstock.db`。不想等初始化就按第三步只读挂载宿主库并配
+   `topics.consistency: cache_only`。另注意：用 root `docker exec` 跑过 tongstock 会让
+   `/data/.tongstock` 变 root 属主，应用写不了 SQLite 的 WAL、同样报 insufficient_data
+   ——入口脚本已修目录层属主，库文件属主异常时手动 `chown -R 10001:10001 /data/.tongstock`。
 
 ## 已知缺口与红线（必须写进交付报告）
 
 - **登录显示缺口（早期记录，已解决）**：容器无显示环境，网页「开始登录」触发的 headed 浏览器在容器里弹不出来，二维码没人扫。首期登录做法：在**宿主机**对挂载目录执行 `sau <平台> login --account main` 把 cookies 写进 `/opt/sau/cookies/`（会立刻被容器读到）；视频号快捷登录依赖 Mac 微信，服务器上不可用。2026-11-30 更新：登录桥已把二维码回传网页（浏览器类走 `qrcode_callback`，B站走 PTY + `qrcode.png`），不再需要 xvfb 或宿主机代扫；宿主机终端命令只作为菜单异常时的兜底。
-- **抖音网页登录 goto 超时（2026-12-01 生产实测）**：外置 SAU 的
-  `uploader/douyin_uploader/main.py` 登录路径是裸 `page.goto("https://creator.douyin.com/")`，
-  Playwright 默认 `wait_until="load"` + 30s。容器网络下抖音页面的字节跳动埋点域名
-  （mssdk.bytedance.com / mon.zijieapi.com / mcs.snssdk.com 等）请求会挂起，`load` 事件常拖过
-  30s → 网页报 `Page.goto: Timeout 30000ms exceeded`，此时二维码还没开始抓。诊断已排除网络与
-  代理：`curl https://creator.douyin.com/` 返回 200 / 0.13s、无代理环境变量、A/B 加不加
-  `--proxy-server=direct://` 完全无差异（不是 0010 那类代理掐断）。同文件 169/1241/1525 行的
-  上传路径早已是 `domcontentloaded` + 90000；`_extract_douyin_qrcode_src` 自带
-  `wait_for_load_state` 与 `wait_for(state="attached")` 重试，不依赖 `load`。
-  **每次用 `scripts/export_sau_runtime.py` 重新导出 SAU 后都要重做这处热修**（SAU 快照固定在
-  git `e9cddcc`，主仓按 `third_party/README.md` 约定不再新增 SAU 补丁）：
+- **浏览器类平台 goto 超时（2026-12-01 生产实测，抖音已证实）**：外置 SAU 多个登录/校验入口用
+  裸 `page.goto(url)`，Playwright 默认 `wait_until="load"` + 30s。容器网络下页面埋点请求挂起会把
+  `load` 拖过 30s → 网页报 `Page.goto: Timeout 30000ms exceeded`，此时二维码还没开始抓。抖音是
+  实锤案例（`uploader/douyin_uploader/main.py` 原 351 行裸 goto）。已排除网络与代理：
+  `curl https://creator.douyin.com/` 200 / 0.13s、无代理环境变量、A/B 加不加
+  `--proxy-server=direct://` 无差异（不是 0010 那类代理掐断）。
+
+  逐平台核对结论（各平台二维码抓取都自带 `wait_for`，改参数不会丢二维码）：
+
+  | 平台 | 入口 | 原状 | 判定 |
+  |---|---|---|---|
+  | 抖音 | `douyin_cookie_gen` | 裸 goto | 已证实故障 |
+  | 快手 | `ks_setup` 登录、`cookie_auth`、2 处上传 | 裸 goto | 同类隐患 |
+  | 视频号 | `tencent_cookie_gen` 登录 | 裸 goto（keepalive 有 domcontentloaded 但只 30s） | 同类隐患 |
+  | 百家号 | `baijiahao_cookie_gen` | 已是 domcontentloaded + 60000，另有直连参数 | 无需改 |
+  | B站 | `_bilibili_login`（PTY + biliup） | 不走浏览器 goto | 完全不同类 |
+
+  **每次用 `scripts/export_sau_runtime.py` 重新导出 SAU 后都要重做**（SAU 快照固定在 git
+  `e9cddcc`，主仓按 `third_party/README.md` 约定不再新增 SAU 补丁）。下面脚本幂等：只给「没有
+  `wait_until` 的 goto」补参数，已有参数的（百家号、抖音上传、视频号上传）自动跳过，可重复执行：
   ```bash
   docker compose exec -T stock-video /opt/venv/bin/python - <<'PY'
   from pathlib import Path
-  p = Path('/opt/sau/uploader/douyin_uploader/main.py')
+  FILES = [
+      'uploader/douyin_uploader/main.py',
+      'uploader/ks_uploader/main.py',
+      'uploader/tencent_uploader/main.py',
+      'uploader/baijiahao_uploader/main.py',
+  ]
+  SUFFIX = ', wait_until="domcontentloaded", timeout=90000)'
+  for rel in FILES:
+      p = Path('/opt/sau') / rel
+      lines = p.read_text(encoding='utf-8').splitlines(keepends=True)
+      changed = []
+      for i, line in enumerate(lines):
+          stripped = line.rstrip('\r\n')
+          body = stripped.strip()
+          if not body.startswith('await page.goto(') or 'wait_until' in body:
+              continue
+          if not body.endswith(')'):
+              print(f'SKIP(multiline) {rel}:{i+1}')
+              continue
+          indent = stripped[:len(stripped) - len(stripped.lstrip())]
+          newline = line[len(stripped):]
+          lines[i] = indent + body[:-1] + SUFFIX + newline
+          changed.append(i + 1)
+      if changed:
+          p.write_text(''.join(lines), encoding='utf-8')
+      print(f'{rel}: patched {changed}' if changed else f'{rel}: already clean')
+  PY
+  ```
+  登录桥每次会话都新起进程重读 SAU 源码，改完**不用重启容器**，直接回网页点「开始登录」重试。
+- **视频号启动失败：容器没有 Google Chrome（2026-12-01 实测）**：外置 SAU
+  `uploader/tencent_uploader/main.py` 的 `_build_launch_kwargs` 在 `LOCAL_CHROME_PATH` 为空时用
+  `channel="chrome"`，要求 `/opt/google/chrome/chrome`；主镜像只装 Debian 的 `/usr/bin/chromium`，
+  于是报 `BrowserType.launch: Chromium distribution 'chrome' is not found at /opt/google/chrome/chrome`。
+  改成 `channel="chromium"` 即可——抖音登录/上传、快手全链路都是这么写的，容器内已实测可用
+  （`patchright` + `channel="chromium"` 能正常打开 creator.douyin.com）。改一处
+  `_build_launch_kwargs` 会同时修好登录、keepalive 与上传三处调用。同样属于「重新导出 SAU 后要重做」：
+  ```bash
+  docker compose exec -T stock-video /opt/venv/bin/python - <<'PY'
+  from pathlib import Path
+  p = Path('/opt/sau/uploader/tencent_uploader/main.py')
   s = p.read_text(encoding='utf-8')
-  old = '            await page.goto("https://creator.douyin.com/")'
-  new = '            await page.goto("https://creator.douyin.com/", wait_until="domcontentloaded", timeout=90000)'
+  old = 'launch_kwargs["channel"] = "chrome"'
+  new = 'launch_kwargs["channel"] = "chromium"'
   if new in s:
       print('already patched')
   else:
@@ -126,7 +182,40 @@ volumes:
       print('patched')
   PY
   ```
-  登录桥每次会话都新起进程重读 SAU 源码，改完**不用重启容器**，直接回网页点「开始登录」重试。
+- **快手：二维码出来了，扫码后却「没啥用」（2026-12-01 实测）**：网页只显示一张静态二维码，
+  扫码后的页面状态（「已扫描，请在手机上确认」/ 风控滑块 / 短信验证）宿主完全看不到；而且
+  `ks_setup` 内部调 `get_ks_cookie` 时不传 `max_checks`，默认 `100×3s=300s`，正好等于
+  LoginFlow 的 300s watchdog（再加抓码约 10s），**桥脚本带诊断的 `timeout` 事件永远发不出来**
+  ——用户最终只看到泛化的「登录超时（300s未完成）——二维码可能已失效」，拿不到真原因。
+  这与抖音那次的竞态是同一类，快手当时漏改。新镜像的 `runtime/sau_login_bridge.py` 已改为直接
+  调 `get_ks_cookie(max_checks=_login_max_checks(...))`，并借 `_save_ks_qrcode` 钩子把活页面
+  回传网页（每 2s 一帧 + 坐标点击 + 刷新指令），超时文案会带「最后页面 / 页面提示」。
+  **镜像未更新前**，可先打这个热修让失败可诊断（只改挂载目录，立即生效，幂等）：
+  ```bash
+  docker compose exec -T stock-video /opt/venv/bin/python - <<'PY'
+  from pathlib import Path
+  p = Path('/opt/sau/uploader/ks_uploader/main.py')
+  s = p.read_text(encoding='utf-8')
+  pairs = [
+      ('    max_checks: int = 100,\n', '    max_checks: int = 80,\n'),
+      ('                "等待快手扫码登录超时",\n',
+       '                "等待快手扫码登录超时（最后页面：" + page.url + "）",\n'),
+  ]
+  for old, new in pairs:
+      if new in s:
+          print('already patched:', new.strip()[:40])
+          continue
+      assert s.count(old) == 1, f'预期 1 处，实际 {s.count(old)} 处: {old!r}'
+      s = s.replace(old, new)
+  p.write_text(s, encoding='utf-8')
+  print('kuaishou login patched')
+  PY
+  ```
+  80×3s=240s，留 60s 给抓码与收尾，桥脚本就能在 watchdog 之前把「最后页面」交给网页。
+  判读：`/opt/sau/logs/kuaishou.log` 末尾若是 `🥳 快手扫码登录成功` → 已登录成功，问题在复验/
+  状态刷新；`😢 ... cookie 校验失败` → cookie 已写但 `cookie_auth` 复验未过（另起无头浏览器
+  加载 storage_state，注意它同样走 `--proxy-server=direct://`）；只有 `🖼️ 二维码已经准备好啦`
+  之后再无输出 → 页面没检测到登录跳转（扫码后未在手机上点「确认登录」，或停在 sts 回调中间态）。
 - **容器内 tongstock 没有新闻库（选题池 503 的常见原因）**：Dockerfile 只 COPY 二进制到
   `/usr/local/bin/tongstock`，`/data/.tongstock` 初始为空；`require_fresh` 需要容器能直连
   东方财富/财联社等 7 个新闻源。网络受限、或同步水位已写但库里无该日期数据时，topic 返回
