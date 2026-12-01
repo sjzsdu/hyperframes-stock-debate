@@ -259,6 +259,116 @@ def test_douyin_wait_drives_page_actions_and_streams_page_view(tmp_path):
     assert '最后页面' in result['message']
 
 
+def _install_fake_kuaishou(*, page, start_timeout=True):
+    """把 uploader.ks_uploader.main 换成假模块，避免测试真的开浏览器。"""
+    names = ('uploader', 'uploader.ks_uploader', 'uploader.ks_uploader.main')
+    saved = {name: sys.modules.get(name) for name in names}
+    pkg = types.ModuleType('uploader'); pkg.__path__ = []
+    sub = types.ModuleType('uploader.ks_uploader'); sub.__path__ = []
+    main = types.ModuleType('uploader.ks_uploader.main')
+    seen: dict[str, object] = {}
+
+    async def cookie_auth(account_file):
+        return False
+
+    async def save_qrcode(page_, account_file, previous=None, qrcode_callback=None):
+        seen['qrcode_page'] = page_
+        return {'image_path': '', 'image_data_url': 'data:image/png;base64,AAAA'}
+
+    def build(success, status, message, account_file, qrcode=None, current_url=''):
+        return {'success': success, 'status': status, 'message': message,
+                'account_file': str(account_file), 'qrcode': qrcode,
+                'current_url': current_url}
+
+    async def get_ks_cookie(account_file, qrcode_callback=None, headless=True,
+                            poll_interval=3, max_checks=100, cdp_url=None):
+        seen['max_checks'] = max_checks
+        await main._save_ks_qrcode(page, account_file, None, qrcode_callback)
+        await asyncio.sleep(0.6)          # 留时间给观察者推第一帧
+        if not start_timeout:
+            return build(True, 'success', '快手扫码登录成功', account_file)
+        return build(False, 'timeout', '等待快手扫码登录超时', account_file)
+
+    main.cookie_auth = cookie_auth
+    main._save_ks_qrcode = save_qrcode
+    main._build_login_result = build
+    main.get_ks_cookie = get_ks_cookie
+    sub.main = main
+    pkg.ks_uploader = sub
+    sys.modules.update({'uploader': pkg, 'uploader.ks_uploader': sub,
+                        'uploader.ks_uploader.main': main})
+    return saved, names, seen
+
+
+def test_kuaishou_login_passes_budget_and_streams_page_view(tmp_path):
+    """快手必须带上 watchdog 预算（原 100×3s 会被硬杀），并回传活页面。"""
+    module = load_bridge()
+    module.EVENT_STREAM = io.StringIO()
+    module.VIEW_MIN_INTERVAL = 0.0
+    module._VIEW_HASH, module._VIEW_AT = '', 0.0
+    module._ACTION_FILE = None
+
+    class FakePage:
+        url = 'https://passport.kuaishou.com/pc/account/login/'
+
+        def locator(self, selector):
+            class Loc:
+                first = property(lambda self: self)
+
+                async def count(self):
+                    return 0
+
+                async def inner_text(self):
+                    return '扫描成功\n请在手机上确认登录'
+            return Loc()
+
+        async def screenshot(self, **kwargs):
+            return b'\xff\xd8\xff\xe0' + b'0' * 40
+
+    saved, names, seen = _install_fake_kuaishou(page=FakePage())
+    try:
+        result = asyncio.run(module._kuaishou_login(
+            sys.modules['uploader.ks_uploader.main'], str(tmp_path / 'c.json'),
+            True, 300.0, None))
+    finally:
+        for name in names:
+            if saved[name] is None:
+                sys.modules.pop(name, None)
+            else:
+                sys.modules[name] = saved[name]
+
+    rows = _events(module.EVENT_STREAM)
+    assert seen['max_checks'] == module._login_max_checks(300)
+    assert seen['max_checks'] < 100
+    views = [r for r in rows if r['event'] == 'page_view']
+    assert views and views[0]['image_data_url'].startswith('data:image/jpeg;base64,')
+    # 超时文案要把「最后页面 + 页面提示」带出来，否则用户只看到泛化的「登录超时」。
+    assert result['status'] == 'timeout'
+    assert '最后页面' in result['message']
+    assert '请在手机上确认登录' in result['message']
+
+
+def test_kuaishou_login_keeps_valid_cookie_without_opening_browser(tmp_path):
+    """已有有效 cookie 时沿用 ks_setup 语义：直接返回有效，不重启扫码。"""
+    module = load_bridge()
+    module.EVENT_STREAM = io.StringIO()
+    account = tmp_path / 'c.json'
+    account.write_text('{}', encoding='utf-8')
+    saved, names, seen = _install_fake_kuaishou(page=None)
+    fake = sys.modules['uploader.ks_uploader.main']
+    fake.cookie_auth = lambda _: asyncio.sleep(0, result=True)
+    try:
+        result = asyncio.run(module._kuaishou_login(fake, str(account), True, 300.0, None))
+    finally:
+        for name in names:
+            if saved[name] is None:
+                sys.modules.pop(name, None)
+            else:
+                sys.modules[name] = saved[name]
+    assert result['success'] is True and result['status'] == 'cookie_valid'
+    assert 'max_checks' not in seen
+
+
 def test_bilibili_menu_timeout_gives_local_command(tmp_path):
     """菜单没选出二维码时早失败，并给出带 --account 的本机兜底命令。"""
     module = load_bridge()

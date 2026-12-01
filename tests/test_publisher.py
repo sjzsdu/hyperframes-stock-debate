@@ -1460,6 +1460,7 @@ def test_auto_login_wakes_wechat_then_probes_again(monkeypatch: pytest.MonkeyPat
     2026-09-28 早档：探活一失败就放弃，视频号整档漏发。拉起是唯一能无人值守
     修好的动作，所以放弃前必须先试一次。
     """
+    monkeypatch.setattr(publisher_module.sys, "platform", "darwin")
     probes = {"n": 0}
 
     def fake_probe(*args: Any, **kwargs: Any) -> bool:
@@ -1486,6 +1487,7 @@ def test_auto_login_wakes_wechat_then_probes_again(monkeypatch: pytest.MonkeyPat
 def test_auto_login_gives_up_when_wechat_never_listens(monkeypatch: pytest.MonkeyPatch,
                                                        tmp_path: Path) -> None:
     """拉起微信后端口仍不监听 = 微信没登录：如实上报，不去烧快捷登录的等待。"""
+    monkeypatch.setattr(publisher_module.sys, "platform", "darwin")
     monkeypatch.setattr(publisher_module, "wechat_desktop_reachable", lambda *a, **k: False)
     monkeypatch.setattr(SauPublisher, "_launch_wechat", staticmethod(lambda: None))
     commands: list[list[str]] = []

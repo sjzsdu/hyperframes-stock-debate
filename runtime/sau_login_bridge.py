@@ -295,6 +295,97 @@ async def _wait_douyin_with_code(page: Any, account_file: str, qrcode_info: dict
         account_file, qrcode_info, page.url)
 
 
+async def _ks_observe(get_page: Any, stop: asyncio.Event) -> None:
+    """快手扫码等待期间的活页面：回传画面 + 消费网页的点击/刷新指令。
+
+    SAU 的 get_ks_cookie 把等待循环内联在模块里，桥脚本拿不到 page；这里借
+    _save_ks_qrcode 钩子取到 page，其余登录状态判定仍由 SAU 自己负责，不复制
+    一份状态机（也避免与它的二维码刷新逻辑打架）。
+    """
+    while not stop.is_set():
+        page = get_page()
+        if page is not None:
+            action = _read_action()
+            if action.get("type") == "click":
+                coords = _action_coords(action)
+                if coords is not None:
+                    try:
+                        await page.mouse.click(*coords)
+                        emit("status", detail=f"已在页面点击 {coords[0]:.0f},{coords[1]:.0f}")
+                    except Exception as exc:
+                        emit("status", detail=f"页面点击失败：{exc}")
+            elif action.get("type") == "refresh":
+                try:
+                    refresh = page.locator("p.qrcode-refresh").first
+                    if await refresh.count():
+                        await refresh.click()
+                    else:
+                        await page.reload()
+                    emit("status", detail="已刷新快手登录二维码，请用 App 重新扫描")
+                except Exception as exc:
+                    emit("status", detail=f"刷新二维码失败：{exc}")
+            await _emit_page_view(page)
+        # 二维码还没生成时快轮询，page 一出现就立刻回传第一帧；之后按 2s 节流。
+        try:
+            await asyncio.wait_for(stop.wait(), timeout=2.0 if page is not None else 0.25)
+        except asyncio.TimeoutError:
+            pass
+
+
+async def _kuaishou_login(kuaishou: Any, account_file: str, headless: bool,
+                          timeout_seconds: float, qrcode_callback: Any) -> dict:
+    """快手登录：绕过 ks_setup 硬编码的 300s 轮询，并给网页接上活页面。
+
+    ks_setup 内部调 get_ks_cookie 时不传 max_checks，默认 100×3s=300s，正好
+    撞上 LoginFlow 的 300s watchdog —— 桥脚本带诊断的 timeout 事件永远发不出
+    来（抖音那次已修过同一处，快手漏了）。这里直接调 get_ks_cookie 并传预算；
+    同时把扫码后的页面状态（「已扫描，请在手机上确认」/ 风控 / 短信验证）回传，
+    否则网页只有一张静态二维码，用户扫完只能干等，看起来就是「扫了没用」。
+    """
+    if Path(account_file).is_file() and await kuaishou.cookie_auth(account_file):
+        return kuaishou._build_login_result(
+            True, "cookie_valid", "cookie有效", account_file)
+
+    holder: dict[str, Any] = {}
+    original_save = kuaishou._save_ks_qrcode
+
+    async def save_with_view(page: Any, path: str, previous: Any = None,
+                             callback: Any = None) -> dict:
+        info = await original_save(page, path, previous, callback)
+        holder["page"] = page
+        return info
+
+    stop = asyncio.Event()
+    observer = asyncio.create_task(_ks_observe(lambda: holder.get("page"), stop))
+    kuaishou._save_ks_qrcode = save_with_view
+    try:
+        result = await kuaishou.get_ks_cookie(
+            account_file, qrcode_callback=qrcode_callback, headless=headless,
+            max_checks=_login_max_checks(timeout_seconds))
+    finally:
+        kuaishou._save_ks_qrcode = original_save
+        stop.set()
+        observer.cancel()
+        with contextlib.suppress(asyncio.CancelledError, Exception):
+            await observer
+
+    if isinstance(result, dict) and result.get("status") == "timeout":
+        page = holder.get("page")
+        url, hint = "", ""
+        if page is not None:
+            try:
+                url = str(page.url or "")
+                hint = " ".join((await page.locator("body").inner_text()).split())[:160]
+            except Exception:
+                pass
+        result["message"] = (
+            f"{result.get('message') or '等待快手扫码登录超时'}；"
+            f"最后页面：{url or '未知'}；页面提示：{hint or '未取到'}。"
+            "若手机已点「确认登录」仍超时，多半是页面停在中间态或触发了风控："
+            "请在网页的浏览器画面里按提示操作，或点「刷新二维码」重来。")
+    return result
+
+
 # ── B站：biliup 只认真实 TTY，且登录前还要在 TUI 菜单里选「扫码登录」 ──────
 # 实测（2026-11-30，macOS biliup）：`biliup -u <cookie> login` 先打印
 #   ? 选择一种登录方式 › 账号密码 / ❯ 短信登录 / 扫码登录 / 浏览器登录 / ...
@@ -512,9 +603,9 @@ async def _login(platform: str, account: str, circuit_dir: str, headless: bool,
                 max_checks=_login_max_checks(timeout_seconds))
         elif platform == "kuaishou":
             from uploader.ks_uploader import main as kuaishou
-            result = await kuaishou.ks_setup(
-                str(account_file), handle=True, return_detail=True,
-                qrcode_callback=qrcode_callback, headless=headless)
+            result = await _kuaishou_login(
+                kuaishou, str(account_file), headless, timeout_seconds,
+                qrcode_callback)
         elif platform == "tencent":
             from uploader.tencent_uploader import main as tencent
             result = await tencent.tencent_setup(

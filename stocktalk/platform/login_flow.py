@@ -214,7 +214,7 @@ class LoginFlow:
             if url:
                 session.qrcode = url
                 if session.state in ACTIVE_STATES:
-                    session.detail = "已生成二维码，请用对应 App 扫码（约 5 分钟内有效）"
+                    session.detail = "已生成二维码，请用对应 App 扫码，并在手机上点「确认登录」（约 5 分钟内有效）"
                 if session.state == "pending":
                     session.state = "qrcode"
         elif name == "awaiting_code":

@@ -758,6 +758,7 @@ def test_install_verifies_the_service_instead_of_trusting_launchctl(tmp_path: Pa
     """legacy ``launchctl load`` 在失败时**也返回 0**（实测从无 GUI 会话的 shell 里
     对任何 plist 都报 EIO 而退出码是 0）。只信返回值的话，输出会说「已加载」，
     而实际上服务根本没注册 —— 于是守护进程不会跑，也就没有发布、更没有反馈。"""
+    monkeypatch.setattr(daemon_mod.sys, "platform", "darwin")
     monkeypatch.setattr(daemon_mod, "plist_path", lambda: tmp_path / "daemon.plist")
     monkeypatch.setattr(daemon_mod, "launchd_state", lambda: "launchd: 未加载")
     calls = _fake_launchctl_calls(monkeypatch)
@@ -777,6 +778,7 @@ def test_install_verifies_the_service_instead_of_trusting_launchctl(tmp_path: Pa
 def test_install_clears_the_disabled_flag_that_unload_leaves_behind(tmp_path: Path, monkeypatch) -> None:
     """``unload -w`` 会把 label 写进 overrides 数据库标成 disabled。不清掉它，
     下一次 load 就会静默失败 —— 也就是「重装一次守护进程＝守护进程消失」。"""
+    monkeypatch.setattr(daemon_mod.sys, "platform", "darwin")
     monkeypatch.setattr(daemon_mod, "plist_path", lambda: tmp_path / "daemon.plist")
     monkeypatch.setattr(daemon_mod, "launchd_state", lambda: "launchd: state=running pid=1")
     calls = _fake_launchctl_calls(monkeypatch)
@@ -794,6 +796,7 @@ def test_install_refuses_to_claim_success_in_the_exit_code(tmp_path: Path, monke
     """没加载上就退非零 —— 包一层脚本的人才能发现。"""
     from stocktalk.cli import main
 
+    monkeypatch.setattr(daemon_mod.sys, "platform", "darwin")
     monkeypatch.setattr(daemon_mod, "plist_path", lambda: tmp_path / "daemon.plist")
     monkeypatch.setattr(daemon_mod, "launchd_state", lambda: "launchd: 未加载")
     _fake_launchctl_calls(monkeypatch)
