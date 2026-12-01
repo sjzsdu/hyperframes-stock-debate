@@ -71,9 +71,10 @@ def _topic_unavailable_message(executable: str, payload: Mapping[str, Any]) -> s
     if failed:
         parts.append(f"不可用数据源：{'、'.join(failed[:6])}。")
     if status == "insufficient_data":
-        parts.append("新闻库里没有该日期的数据，不是「今天没新闻」：检查 "
-                     "~/.tongstock/cache 是否已同步；容器部署需挂载宿主 tongstock 数据目录，"
-                     "或让容器能访问新闻源后执行 tongstock topic --refresh。")
+        parts.append("新闻库里没有该日期的数据或股票关联，不是「今天没新闻」：检查 "
+                     "~/.tongstock/cache 的股票名录和新闻关联；容器部署需导入已验证的选题缓存，"
+                     "或先执行 stockinfo sync --force，再执行 news fetch --global 和 news reindex。"
+                     "缺名录或关联时，单独 topic --refresh 无法修复。")
     elif status == "stale":
         parts.append("数据源部分失败且库内无存量数据，请检查网络后重试。")
     parts.append("按数据真源约束，不会用空榜单或推测数据代替。")
@@ -144,13 +145,16 @@ class TopicPicker:
         return subprocess.run(list(command), cwd=str(cwd), capture_output=True, text=True,
                               encoding="utf-8", errors="replace", timeout=self.timeout)
 
-    def topics(self, date: str | None = None, top: int = 10) -> list[HotTopic]:
+    def topics(self, date: str | None = None, top: int = 10, *, refresh: bool = False) -> list[HotTopic]:
         """Today's ranking, best first. Raises TopicError with a usable message."""
         command = [self.executable, "topic", "--json", "-n", str(max(1, top))]
         if date:
             command.insert(2, date)
         if self.consistency:
             command += ["--consistency", self.consistency]
+        # cache_only is a read-only contract, including when the user clicks refresh.
+        if refresh and self.consistency != "cache_only":
+            command.append("--refresh")
         try:
             completed = self._runner(command, Path.cwd())
         except FileNotFoundError as exc:

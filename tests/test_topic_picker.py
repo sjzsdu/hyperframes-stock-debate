@@ -126,7 +126,7 @@ def test_topics_error_carries_tongstock_diagnosis(tmp_path: Path) -> None:
     assert "insufficient_data" in text and "syncedCount=0" in text
     assert "该日期无新闻" in text and "财联社" in text
     assert "新闻库里没有该日期的数据" in text
-    assert "挂载宿主" in text
+    assert "stockinfo sync --force" in text and "news reindex" in text
     assert "可能当天还没有抓取到新闻" not in text
 
 
@@ -245,3 +245,18 @@ def test_broken_ledger_file_does_not_stop_a_run(tmp_path: Path) -> None:
 
     assert picker.ledger() == {}
     assert picker.select(_topics()).code == "000910"
+
+
+@pytest.mark.parametrize("consistency", ["", "require_fresh", "allow_stale", "cache_only"])
+def test_explicit_refresh_reaches_source_except_in_cache_only(tmp_path, consistency):
+    seen = []
+
+    def runner(command, cwd):
+        seen.append(command)
+        return FakeCompleted(stdout=json.dumps(RANKING))
+
+    picker = _picker(tmp_path, runner, consistency=consistency)
+    picker.topics()
+    picker.topics(refresh=True)
+    assert "--refresh" not in seen[0]
+    assert ("--refresh" in seen[1]) == (consistency != "cache_only")
