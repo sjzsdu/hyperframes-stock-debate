@@ -514,6 +514,8 @@ def create_app(config=None, *, root=Path(".platform"), origin="http://127.0.0.1:
 
     app.extensions["login_flow"] = LoginFlow(
         timeout=float(publish_cfg.get("login_timeout_seconds", 300)),
+        qrcode_timeout=float(publish_cfg.get("login_qrcode_timeout_seconds", 60)),
+        browser_dir=store.root / "browser-runtime",
         on_success=_invalidate_probe)
 
     @app.before_request
