@@ -391,6 +391,95 @@ async def _kuaishou_login(kuaishou: Any, account_file: str, headless: bool,
     return result
 
 
+async def _tencent_observe(page: Any, tencent: Any, account_file: str,
+                           callback: Any, stop: asyncio.Event) -> None:
+    while not stop.is_set():
+        try:
+            action = _read_action()
+            if action.get('type') == 'click':
+                coords = _action_coords(action)
+                if coords is not None:
+                    await page.mouse.click(*coords)
+            elif action.get('type') == 'refresh':
+                await tencent._refresh_tencent_qrcode(page)
+                await tencent._save_tencent_qrcode(page, account_file, qrcode_callback=callback)
+            await _emit_page_view(page)
+        except Exception as exc:
+            emit('status', detail=_detail(exc, '视频号页面操作失败'))
+        try:
+            await asyncio.wait_for(stop.wait(), timeout=2)
+        except asyncio.TimeoutError:
+            pass
+
+
+async def _tencent_login(tencent: Any, account_file: str, headless: bool,
+                         timeout_seconds: float, callback: Any) -> dict:
+    """Do not enter a scan wait unless a QR image has actually reached the web UI.
+
+    The vendor's cookie_gen catches QR extraction errors and then waits five
+    minutes for an invisible scan. Its quick-login probe also delays headless
+    servers, where no desktop WeChat client is available.
+    """
+    if Path(account_file).is_file():
+        try:
+            if await asyncio.wait_for(tencent.cookie_auth(account_file), timeout=10):
+                return tencent._build_login_result(True, 'cookie_valid', 'cookie有效', account_file)
+        except asyncio.TimeoutError:
+            return tencent._build_login_result(
+                False, 'timeout', '现有视频号登录态复核超时，状态未知；未覆盖 cookie，请复核', account_file)
+
+    started = time.monotonic()
+    emit('status', detail='正在启动视频号浏览器并加载登录页…')
+    async with tencent.async_playwright() as driver:
+        browser = await driver.chromium.launch(**tencent._build_launch_kwargs(headless=headless))
+        context = None
+        stop = asyncio.Event()
+        observer = None
+        try:
+            context = await browser.new_context()
+            page = await context.new_page()
+            await page.goto(tencent.TENCENT_LOGIN_URL, wait_until='domcontentloaded', timeout=30000)
+            await asyncio.wait_for(_emit_page_view(page, force=True), timeout=5)
+            observer = asyncio.create_task(_tencent_observe(page, tencent, account_file, callback, stop))
+            if not headless and sys.platform == 'darwin' and await tencent._try_tencent_quick_login(page):
+                result = tencent._build_login_result(True, 'success', '视频号快捷登录成功', account_file)
+            else:
+                emit('status', detail='视频号登录页已打开，正在提取微信二维码…')
+                try:
+                    info = await asyncio.wait_for(tencent._save_tencent_qrcode(
+                        page, account_file, qrcode_callback=callback), timeout=20)
+                    if not info or not (info.get('image_path') or info.get('image_data_url')):
+                        raise RuntimeError('平台未返回二维码图片')
+                except Exception as exc:
+                    return tencent._build_login_result(
+                        False, 'failed', f'视频号二维码提取失败：{type(exc).__name__}: {exc}；'
+                        f'请检查网页中的浏览器画面与服务端网络。最后页面：{page.url}', account_file)
+                remaining = max(1.0, timeout_seconds - (time.monotonic() - started) - 15)
+                result = await asyncio.wait_for(tencent._wait_for_tencent_login(
+                    page, account_file, info, qrcode_callback=callback,
+                    max_checks=_login_max_checks(remaining)), timeout=remaining)
+            if result.get('success'):
+                await context.storage_state(path=account_file)
+                if not await asyncio.wait_for(tencent.cookie_auth(account_file), timeout=10):
+                    return tencent._build_login_result(
+                        False, 'cookie_invalid', '视频号扫码完成，但新会话复核未通过', account_file)
+            return result
+        except asyncio.TimeoutError:
+            return tencent._build_login_result(
+                False, 'timeout', '视频号登录阶段超时；请检查浏览器画面和服务端网络后重试', account_file)
+        finally:
+            stop.set()
+            if observer is not None:
+                observer.cancel()
+                with contextlib.suppress(asyncio.CancelledError, Exception):
+                    await observer
+            try:
+                if context is not None:
+                    await context.close()
+            finally:
+                await browser.close()
+
+
 # ── B站：biliup 只认真实 TTY，且登录前还要在 TUI 菜单里选「扫码登录」 ──────
 # 实测（2026-11-30，macOS biliup）：`biliup -u <cookie> login` 先打印
 #   ? 选择一种登录方式 › 账号密码 / ❯ 短信登录 / 扫码登录 / 浏览器登录 / ...
@@ -423,8 +512,8 @@ def _readable_tail(raw: bytes, limit: int = 300) -> str:
     return " / ".join(lines[-8:])[-limit:]
 
 
-def _bilibili_menu_steps(text: str) -> int:
-    """算「从当前高亮项到扫码登录还差几下方向键」；解析不出来就按实测默认 1。
+def _bilibili_menu_steps(text: str) -> int | None:
+    """算「从当前高亮项到扫码登录还差几下方向键」；菜单不完整时不猜。
 
     PTY 输出会把每个菜单项之间塞一个空行（\\r\\n 重绘），必须先丢掉空行再数
     行号，否则「短信登录 → 扫码登录」会被算成 2 步，误选到「浏览器登录」。
@@ -439,14 +528,14 @@ def _bilibili_menu_steps(text: str) -> int:
             scan = index
             break
     if scan is None:
-        return 1
+        return None
     current = None
     for index in range(len(lines) - 1, -1, -1):
         if "❯" in lines[index]:
             current = index
             break
     if current is None:
-        return 1
+        return None
     return max(-6, min(6, scan - current))
 
 
@@ -463,6 +552,7 @@ def _bilibili_login(account_file: Path, root: Path) -> dict:
         return {"success": False,
                 "message": "当前系统没有 pty，无法网页登录 B站；请在服务主机终端执行 sau bilibili login --account <账号>"}
     try:
+        emit("status", detail="正在准备 B站登录工具（首次使用可能需要下载）…")
         binary = _biliup_binary()
     except Exception as exc:
         return {"success": False,
@@ -474,10 +564,17 @@ def _bilibili_login(account_file: Path, root: Path) -> dict:
         pass
     try:
         master, slave = pty.openpty()
+        import fcntl
+        import struct
+        import termios
+        fcntl.ioctl(slave, termios.TIOCSWINSZ, struct.pack('HHHH', 30, 100, 0, 0))
+        env = dict(os.environ)
+        if env.get('TERM', '') in ('', 'dumb'):
+            env['TERM'] = 'xterm-256color'
         proc = subprocess.Popen(
             [str(binary), "-u", str(account_file), "login"],
             stdin=slave, stdout=slave, stderr=slave,
-            cwd=str(root), close_fds=True)
+            cwd=str(root), close_fds=True, env=env)
     except OSError as exc:
         return {"success": False, "message": f"启动 biliup 失败：{exc}"}
     os.close(slave)
@@ -494,6 +591,10 @@ def _bilibili_login(account_file: Path, root: Path) -> dict:
                 data = os.read(master, 65536)
                 if not data:
                     return
+                # A PTY is not a terminal emulator: console/dialoguer may ask
+                # for the cursor position before it will render its menu.
+                if b'\x1b[6n' in data:
+                    os.write(master, b'\x1b[1;1R')
                 with chunks_lock:
                     chunks.append(data)
             except OSError:
@@ -511,15 +612,13 @@ def _bilibili_login(account_file: Path, root: Path) -> dict:
                 raw = b"".join(chunks)
             clean = _strip_ansi(raw)
             # 等菜单整块渲染完再算步数，别拿半截输出按错方向键。
-            menu_ready = (all(mark in clean for mark in (
-                "选择一种登录方式", "账号密码", "短信登录", "扫码登录", "浏览器登录"))
-                and "❯" in clean)
-            if not chose_menu and menu_ready:
-                steps = _bilibili_menu_steps(clean)
+            steps = _bilibili_menu_steps(clean)
+            if not chose_menu and steps is not None:
                 keys = (b"\x1b[B" * steps if steps >= 0 else b"\x1b[A" * (-steps)) + b"\r"
                 try:
                     os.write(master, keys)
                     chose_menu = True
+                    emit("status", detail="已选择 B站扫码登录，正在请求二维码…")
                 except OSError:
                     pass
             # 菜单顺序若随 biliup 版本变化，确认行会暴露选错的方式；早失败比让用户干等 5 分钟好。
@@ -541,7 +640,8 @@ def _bilibili_login(account_file: Path, root: Path) -> dict:
                     emit("qrcode", path=str(qr))
             if not qr_seen and time.monotonic() - started > BILIBILI_MENU_TIMEOUT:
                 return {"success": False,
-                        "message": "biliup 未生成二维码（登录菜单自动选择可能未生效）；"
+                        "message": "biliup 未生成二维码（登录菜单或请求未完成）；"
+                                   f"最后输出：{_readable_tail(raw) or '无输出'}；"
                                    "请在服务主机终端执行 sau bilibili login --account <账号>，手动选「扫码登录」"}
             time.sleep(BILIBILI_POLL_INTERVAL)
         code = proc.wait(timeout=5)
@@ -613,9 +713,8 @@ async def _login(platform: str, account: str, circuit_dir: str, headless: bool,
                 qrcode_callback)
         elif platform == "tencent":
             from uploader.tencent_uploader import main as tencent
-            result = await tencent.tencent_setup(
-                str(account_file), handle=True, return_detail=True,
-                qrcode_callback=qrcode_callback, headless=headless)
+            result = await _tencent_login(
+                tencent, str(account_file), headless, timeout_seconds, qrcode_callback)
         elif platform == "xiaohongshu":
             from uploader.xiaohongshu_uploader import main as xhs
             result = await xhs.xiaohongshu_setup(
