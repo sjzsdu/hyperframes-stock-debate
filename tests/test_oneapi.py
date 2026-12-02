@@ -72,6 +72,48 @@ def test_socket_read_timeout_covers_long_generation_silence():
     assert seen['socket'] > 60
 
 
+def test_models_get_retries_transient_blip_then_succeeds(monkeypatch):
+    # 2026-12-01 22:39：/models 撞上一次 >5s 的瞬时抖动（正常端到端实测 0.18s），
+    # 旧代码单次 5s 预算零重试 → 整轮运行裸 traceback。GET 幂等且结果已知，必须重试。
+    monkeypatch.setattr(OneAPIClient, 'MODELS_BACKOFF', (0.0, 0.0))
+    calls = []
+    def transport(req, timeout):
+        calls.append(timeout)
+        if len(calls) < 3:
+            raise TimeoutError('transient')
+        return response({'data': [{'id': 'qwen-plus'}]})
+    client = OneAPIClient('qwen-plus', urlopen=transport, validate_model=True)
+    assert client.models() == ['qwen-plus']
+    assert len(calls) == 3
+    assert {t for t in calls} == {OneAPIClient.MODELS_TIMEOUT}
+
+
+def test_models_get_gives_up_after_bounded_attempts(monkeypatch):
+    monkeypatch.setattr(OneAPIClient, 'MODELS_BACKOFF', (0.0, 0.0))
+    calls = []
+    def transport(*a, **kw):
+        calls.append(1)
+        raise TimeoutError('gateway down')
+    with pytest.raises(OneAPIRequestError) as error:
+        OneAPIClient('fixture', urlopen=transport).models()
+    assert error.value.code == 'UPSTREAM_TIMEOUT'
+    # GET 无副作用：超时是「没发生」，不是「可能已发生」——重试与报错都不必含糊。
+    assert error.value.outcome_unknown is False
+    assert len(calls) == OneAPIClient.MODELS_ATTEMPTS
+
+
+def test_models_get_never_retries_deterministic_auth_failure(monkeypatch):
+    # 确定性失败（鉴权/配置/额度）重试只会白等——只放行瞬时类错误码。
+    monkeypatch.setattr(OneAPIClient, 'MODELS_BACKOFF', (0.0, 0.0))
+    calls = []
+    def transport(req, **kw):
+        calls.append(1)
+        raise urllib.error.HTTPError(req.full_url, 401, 'secret upstream', {}, response({}))
+    with pytest.raises(OneAPIRequestError, match='UPSTREAM_AUTH'):
+        OneAPIClient(urlopen=transport).models()
+    assert len(calls) == 1
+
+
 @pytest.mark.parametrize('status,body,code',[(401,{},'UPSTREAM_AUTH'),(403,{},'UPSTREAM_AUTH'),(429,{},'RATE_LIMITED'),(429,{'error':{'code':'insufficient_quota'}},'QUOTA_EXCEEDED'),(404,{'error':{'code':'model_not_found'}},'MODEL_UNAVAILABLE'),(500,{'error':{'message':'fixture-only-not-a-real-key'}},'UPSTREAM_ERROR')])
 def test_error_matrix_is_redacted(status,body,code):
     def transport(req,**kw): raise urllib.error.HTTPError(req.full_url,status,'secret upstream',{},response(body))

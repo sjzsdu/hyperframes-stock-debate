@@ -35,6 +35,7 @@ from stocktalk.modules.daemon import (
     uninstall_launchd,
 )
 from stocktalk.modules.notify import TEST, RunReport, build_notifier
+from stocktalk.modules.providers.oneapi import OneAPIRequestError
 from stocktalk.modules.publisher import (
     AUTO_LOGIN_PLATFORMS,
     PLATFORM_SPECS,
@@ -881,6 +882,13 @@ def _run_all(pipeline: Pipeline, targets: list[tuple[str, str | None]], args: ar
         try:
             result = pipeline.run(code, stock_name=name, render=not args.no_render, preview=args.preview,
                                   publish=args.publish)
+        except OneAPIRequestError as exc:
+            # 网关错误不是 PipelineError，不接住就是裸 traceback：用户烧掉的
+            # 4.5 分钟预检+行情只会变成一堆栈帧。批量语义与 PipelineError 同款
+            # ——一只票失败不拦住其余（见本函数 docstring）。
+            print(f"\n✗ {code} 生成失败：{exc}")
+            failures.append((code, f"生成失败：{exc}"))
+            continue
         except PipelineError as exc:
             print(f"\n✗ {code} 生成失败：{exc}")
             failures.append((code, f"生成失败：{exc}"))

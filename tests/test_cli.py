@@ -12,6 +12,7 @@ from unittest.mock import patch
 import pytest
 
 from stocktalk import cli
+from stocktalk.modules.providers.oneapi import OneAPIRequestError
 from stocktalk.modules.topic_picker import HotTopic
 from stocktalk.pipeline import PipelineError
 
@@ -136,6 +137,24 @@ def test_run_all_reports_platform_failures(capsys: pytest.CaptureFixture[str]) -
     failures = cli._run_all(pipeline, [("601689", None)], _args())  # type: ignore[arg-type]
 
     assert failures == [("601689", "发布失败：抖音")]
+
+
+def test_run_all_records_gateway_error_as_clean_failure(capsys: pytest.CaptureFixture[str]) -> None:
+    """网关错误不是 PipelineError：不接住就是裸 traceback（2026-12-01 实锤）。
+
+    预检+行情已烧掉 4.5 分钟后，用户需要的是一行「失败原因 + 下一步」，
+    不是一栈帧；批量语义也要保住——一只票失败不拦住其余目标。
+    """
+    pipeline = FakePipeline({"600519": OneAPIRequestError("UPSTREAM_TIMEOUT")})
+
+    failures = cli._run_all(pipeline, [("601689", None), ("600519", None)], _args())  # type: ignore[arg-type]
+
+    assert pipeline.calls == ["601689", "600519"]
+    assert [code for code, _ in failures] == ["600519"]
+    assert "UPSTREAM_TIMEOUT" in failures[0][1]
+    out = capsys.readouterr().out
+    assert "✗ 600519 生成失败" in out
+    assert "Traceback" not in out
 
 
 # ---------------------------------------------------------------------------

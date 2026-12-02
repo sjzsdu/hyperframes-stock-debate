@@ -62,6 +62,18 @@ class OneAPIClient:
     # 单次 socket 读的阻塞上限。长剧本生成期间网关可能 60s+ 不吐字节，socket 读超时
     # 必须大于这个静默期，但要有界（防止单 read 无限挂住）；总预算由 deadline 控制。
     SOCKET_READ_TIMEOUT = 90.0
+    # GET /models 的单次预算（含受监督子进程启动）。清单查询端到端实测 ~0.18s
+    # （2026-12-01），但旧默认 5s 叠上一次瞬时网络抖动就出局：当晚 22:39 一次 >5s 的
+    # 抖动把整轮运行（4.5 分钟预检+行情）打成裸 traceback。15s 是「抖动也活得过去」
+    # 的余量，仍远小于对话的 300s 总预算。
+    MODELS_TIMEOUT = 15.0
+    # 幂等 GET 的重试：清单拉取无副作用、结果已知（outcome_unknown=False），重试不
+    # 违反「POST 结果未知绝不重放」的红线——那条红线只管 /chat/completions。
+    # 只重试瞬时类错误码；鉴权/配置/额度是确定性失败，重试只会白等。退避序列按
+    # 重试序号取值，测试可整体置零免睡。
+    MODELS_ATTEMPTS = 3
+    MODELS_BACKOFF = (1.0, 2.0)
+    RETRYABLE_GET = frozenset({"UPSTREAM_TIMEOUT", "RATE_LIMITED", "UPSTREAM_ERROR"})
 
     def __init__(self, model: str = "", *, base_url: str = BASE_URL, api_key_env: str = KEY_ENV,
                  urlopen: Callable[..., Any] | None = None, default_timeout: float = 60, validate_model: bool = False):
@@ -133,7 +145,18 @@ class OneAPIClient:
             raise OneAPIRequestError("UPSTREAM_ERROR", outcome_unknown=payload is not None) from None
 
     def models(self) -> list[str]:
-        data = self._request("/models")
+        """拉取模型清单。GET 幂等、结果已知，瞬时失败可安全重试；POST 仍是单次语义。"""
+        data: dict[str, Any] | None = None
+        for attempt in range(1, self.MODELS_ATTEMPTS + 1):
+            try:
+                data = self._request("/models", timeout=self.MODELS_TIMEOUT)
+                break
+            except OneAPIRequestError as exc:
+                if exc.code not in self.RETRYABLE_GET or attempt >= self.MODELS_ATTEMPTS:
+                    raise
+                time.sleep(self.MODELS_BACKOFF[min(attempt - 1, len(self.MODELS_BACKOFF) - 1)])
+        if not isinstance(data, dict):  # pragma: no cover - attempts>=1 恒 break 或 raise
+            raise OneAPIRequestError("UPSTREAM_ERROR")
         try:
             models = sorted({row["id"] for row in data["data"] if isinstance(row["id"], str) and row["id"]})
             return models
