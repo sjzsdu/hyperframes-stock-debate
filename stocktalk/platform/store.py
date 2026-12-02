@@ -31,7 +31,7 @@ class Store:
         self.root.chmod(0o700)
         self.path = self.root / "tasks.sqlite3"
         with self.connection() as db:
-            if db.execute("PRAGMA user_version").fetchone()[0] not in (0, 1, 2):
+            if db.execute("PRAGMA user_version").fetchone()[0] not in (0, 1, 2, 3):
                 raise Conflict("数据库版本不兼容；请先备份并使用匹配版本启动")
             db.executescript('''
             PRAGMA journal_mode=WAL;
@@ -55,8 +55,12 @@ class Store:
               report TEXT, created_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ','now')));
             CREATE UNIQUE INDEX IF NOT EXISTS pub_active ON publication(task_id,platform,account)
               WHERE status IN ('pending','submitting','succeeded','outcome_unknown');
-            PRAGMA user_version=2;
             ''')
+            columns = {r["name"] for r in db.execute("PRAGMA table_info(task)")}
+            for column in ("started_at", "stage_started_at", "finished_at"):
+                if column not in columns:
+                    db.execute(f"ALTER TABLE task ADD COLUMN {column} TEXT")
+            db.execute("PRAGMA user_version=3")
 
     @contextmanager
     def connection(self) -> Iterator[sqlite3.Connection]:
@@ -106,6 +110,18 @@ class Store:
             if not row:
                 return None
             data = dict(row)
+            # Only comparable, completed runs count; queue time is excluded.
+            durations = [r[0] for r in db.execute('''
+                SELECT (julianday(finished_at)-julianday(started_at))*86400
+                FROM task WHERE status='succeeded' AND type_id=? AND model=?
+                  AND julianday(finished_at) > julianday(started_at)
+                ORDER BY created_at DESC LIMIT 20
+            ''', (data["type_id"], data["model"])) if r[0] and r[0] > 0]
+            data["duration_reference"] = ({"samples": len(durations),
+                "low_seconds": round(min(durations)), "high_seconds": round(max(durations))}
+                if len(durations) >= 3 else None)
+            data["queue_ahead"] = (db.execute("SELECT COUNT(*) FROM task WHERE status='running' OR (status='queued' AND (created_at,id)<(?,?))",
+                (data["created_at"], task_id)).fetchone()[0] if data["status"] == "queued" else None)
             for k in ("snapshot", "result", "error"):
                 data[k] = json.loads(data[k]) if data[k] else None
             data["artifacts"] = [dict(r) for r in db.execute("SELECT * FROM artifact WHERE task_id=? ORDER BY path", (task_id,))]
@@ -139,25 +155,25 @@ class Store:
         limit = max(1, min(page["limit"], 100))
         offset = max(0, page["offset"])
         with self.connection() as db:
-            return [dict(r) for r in db.execute("SELECT id,stock,type_id,model,status,stage,created_at FROM task" +
+            return [dict(r) for r in db.execute("SELECT id,stock,type_id,model,status,stage,created_at,started_at,stage_started_at,finished_at FROM task" +
                     (" WHERE " + " AND ".join(where) if where else "") + " ORDER BY created_at DESC LIMIT ? OFFSET ?", (*values, limit, offset))]
 
     def claim(self) -> dict[str, Any] | None:
         with self.connection() as db:
             db.execute("BEGIN IMMEDIATE")
-            row = db.execute("SELECT id FROM task WHERE status='queued' ORDER BY created_at LIMIT 1").fetchone()
+            row = db.execute("SELECT id FROM task WHERE status='queued' ORDER BY created_at,id LIMIT 1").fetchone()
             if not row:
                 return None
-            db.execute("UPDATE task SET status='running',stage='generation',attempt=attempt+1 WHERE id=? AND status='queued'", (row["id"],))
+            db.execute("UPDATE task SET status='running',stage='generation',attempt=attempt+1,started_at=strftime('%Y-%m-%dT%H:%M:%fZ','now'),stage_started_at=strftime('%Y-%m-%dT%H:%M:%fZ','now') WHERE id=? AND status='queued'", (row["id"],))
         return self.get(row["id"], private=True)
 
     def stage(self, task_id: str, stage: str) -> None:
         with self.connection() as db:
-            db.execute("UPDATE task SET stage=? WHERE id=? AND status='running'", (stage, task_id))
+            db.execute("UPDATE task SET stage=?,stage_started_at=strftime('%Y-%m-%dT%H:%M:%fZ','now') WHERE id=? AND status='running' AND stage<>?", (stage, task_id, stage))
 
     def fail(self, task_id: str, error: dict[str, Any]) -> None:
         with self.connection() as db:
-            db.execute("UPDATE task SET status='failed',stage='failed',error=? WHERE id=?", (json.dumps(error), task_id))
+            db.execute("UPDATE task SET status='failed',stage='failed',finished_at=strftime('%Y-%m-%dT%H:%M:%fZ','now'),error=? WHERE id=?", (json.dumps(error), task_id))
 
     def complete(self, task_id: str, result: dict[str, Any], directory: Path) -> None:
         entries = []
@@ -169,7 +185,7 @@ class Store:
                                 path.stat().st_size, _sha256(path)))
         with self.connection() as db:
             db.executemany("INSERT INTO artifact VALUES(?,?,?,?,?,?)", entries)
-            db.execute("UPDATE task SET status='succeeded',stage='review',result=? WHERE id=?", (json.dumps(result), task_id))
+            db.execute("UPDATE task SET status='succeeded',stage='review',finished_at=strftime('%Y-%m-%dT%H:%M:%fZ','now'),result=? WHERE id=?", (json.dumps(result), task_id))
 
     def artifact(self, artifact_id: str, task_id: str) -> Path | None:
         with self.connection() as db:
@@ -225,7 +241,7 @@ class Store:
         with self.connection() as db:
             interrupted = db.execute("SELECT COUNT(*) FROM task WHERE status='running'").fetchone()[0]
             submitting = db.execute("SELECT COUNT(*) FROM publication WHERE status='submitting'").fetchone()[0]
-            db.execute("UPDATE task SET status='interrupted',stage='interrupted',error=? WHERE status='running'",
+            db.execute("UPDATE task SET status='interrupted',stage='interrupted',finished_at=strftime('%Y-%m-%dT%H:%M:%fZ','now'),error=? WHERE status='running'",
                        (json.dumps({"code": "INTERRUPTED", "message": "执行中断，请确认旧子进程退出后重试"}),))
             db.execute("UPDATE publication SET status='outcome_unknown',report=? WHERE status='submitting'",
                        (json.dumps({"code": "OUTCOME_UNKNOWN", "message": "提交中断，请人工核对远端结果；禁止自动补发"}),))

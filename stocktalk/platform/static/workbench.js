@@ -60,6 +60,76 @@
     }
     const textNode = (tag, text, cls) => { const e = document.createElement(tag); e.textContent = text; if (cls)
         e.className = cls; return e; };
+    const generationSteps = [
+        ["market", "获取行情", "正在读取个股行情与公司资料。"],
+        ["dialogue", "创作脚本", "正在组织观点、生成视频脚本，模型响应需要一些时间。"],
+        ["compliance", "检查内容", "正在检查脚本内容与合规要求。"],
+        ["tts", "合成配音", "正在逐段生成语音，长脚本会花更多时间。"],
+        ["build", "编排画面", "正在组合字幕、声音与画面。"],
+        ["render", "渲染视频", "正在渲染视频与封面，耗时取决于视频长度和本机性能。"],
+        ["validate", "校验成片", "正在检查音视频并保存产物，完成后即可审阅。"],
+    ];
+    const stageName = (stage) => generationSteps.find(step => step[0] === stage)?.[1]
+        || { queued: "等待开始", generation: "准备生成", review: "等待审阅", failed: "生成失败", interrupted: "执行中断" }[stage] || "处理中";
+    const secondsSince = (iso, end = Date.now()) => iso ? Math.max(0, Math.floor((end - Date.parse(iso)) / 1000)) || 0 : 0;
+    const duration = (seconds) => seconds < 60 ? `${Math.floor(seconds)} 秒` : `${Math.floor(seconds / 60)} 分 ${Math.floor(seconds % 60)} 秒`;
+    let progressTask = null, lastProgressSync = 0;
+    function renderGeneration(root, task, fresh = true, errorText = "") {
+        const panel = root.querySelector(".generation-progress");
+        if (!panel)
+            return;
+        const active = ["queued", "running"].includes(task.status);
+        panel.hidden = !active;
+        if (!active)
+            return;
+        const q = (selector) => query(selector, panel);
+        const queued = task.status === "queued", index = generationSteps.findIndex(step => step[0] === task.stage);
+        const title = queued ? "视频已入队" : stageName(task.stage);
+        if (q(".generation-title").textContent !== title)
+            q(".generation-title").textContent = title;
+        q(".generation-description").textContent = queued
+            ? (task.queue_ahead ? `前面还有 ${task.queue_ahead} 个任务，本机按顺序生成。` : "等待执行器开始生成。")
+            : generationSteps[index]?.[2] || "正在准备本次生成所需的资源。";
+        q(".generation-elapsed").textContent = queued ? `已排队 ${duration(secondsSince(task.created_at))}`
+            : task.started_at ? `已生成 ${duration(secondsSince(task.started_at))}` : "开始时间未记录";
+        const reference = task.duration_reference;
+        let estimate = "暂无足够的同类型、同模型耗时记录，暂时无法估算完成时间。";
+        if (reference) {
+            const range = `${duration(reference.low_seconds)}–${duration(reference.high_seconds)}`;
+            const elapsed = secondsSince(task.started_at);
+            estimate = queued ? `开始后耗时参考 ${range}（不含排队）。`
+                : elapsed >= reference.high_seconds ? "已超过历史耗时范围，仍在等待当前步骤完成。"
+                    : `预计还需 ${duration(Math.max(0, reference.low_seconds - elapsed))}–${duration(reference.high_seconds - elapsed)}。`;
+            estimate += ` 依据最近 ${reference.samples} 条同类型、同模型成功任务，仅供参考。`;
+        }
+        q(".generation-estimate").textContent = estimate;
+        const steps = q(".generation-steps");
+        // Keep the live region stable while only elapsed time changes.
+        const signature = `${task.status}:${task.stage}`;
+        if (steps.dataset.stage !== signature) {
+            steps.dataset.stage = signature;
+            steps.replaceChildren();
+            for (const [i, step] of generationSteps.entries()) {
+                const li = textNode("li", "", i < index ? "done" : i === index && !queued ? "current" : "");
+                if (i === index && !queued)
+                    li.setAttribute("aria-current", "step");
+                li.append(textNode("span", i < index ? "✓" : String(i + 1), "generation-step-number"), textNode("span", step[1]));
+                steps.append(li);
+            }
+        }
+        const slow = !queued && task.stage_started_at && secondsSince(task.stage_started_at) >= 180;
+        const warning = q(".generation-warning");
+        warning.hidden = !slow;
+        warning.textContent = slow ? `当前阶段已持续 ${duration(secondsSince(task.stage_started_at))}。较慢不代表失败；可刷新状态，若持续无变化，请检查服务主机与生成服务。` : "";
+        const sync = q(".generation-sync");
+        sync.textContent = fresh ? `状态已同步 · ${new Date().toLocaleTimeString("zh-CN", { hour12: false })}`
+            : `状态更新失败${errorText ? `（${errorText}）` : ""}，正在显示上次结果（${new Date(lastProgressSync).toLocaleTimeString("zh-CN", { hour12: false })}）。将自动重连，也可手动刷新。`;
+        sync.classList.toggle("sync-error", !fresh);
+        q(".refresh-generation").onclick = () => open(task.id).catch(e => {
+            renderGeneration($("#task-body"), task, false, message(e));
+            notice(message(e), "error");
+        });
+    }
     // ── 工作区导航：一屏一件事，默认落在任务处置 ──────────────────────────
     const viewCopy = {
         tasks: { eyebrow: "任务工作台", title: "先看结果，再决定下一步", sub: "失败的任务直接给出处置动作；成功任务在这里审阅与发布。" },
@@ -868,16 +938,18 @@
             head.append(textNode("span", label));
         area.append(head);
         if (!tasks.length)
-            area.append(textNode("p", "没有符合条件的任务。切到「生成」页创建一条视频，或清空筛选条件。", "placeholder"));
+            area.append(textNode("p", "没有符合条件的任务。点「新建视频」创建一条视频，或清空筛选条件。", "placeholder"));
         for (const task of tasks) {
             const button = document.createElement("button");
             button.className = "task-row" + (selected === task.id ? " selected" : "");
             button.dataset.status = task.status;
             const stock = textNode("span", "", "cell-stock");
             stock.append(textNode("strong", task.stock), textNode("small", `${task.type_id} · ${task.model}`));
+            if (["running", "queued"].includes(task.status))
+                stock.append(textNode("small", `${stageName(task.stage)} · ${task.status === "queued" ? "已排队 " + duration(secondsSince(task.created_at)) : task.started_at ? "已生成 " + duration(secondsSince(task.started_at)) : "开始时间未记录"}`, "task-progress-summary"));
             const status = textNode("span", "", "cell-status");
             status.append(textNode("span", statusNames[task.status] || task.status, "badge"));
-            button.append(stock, textNode("span", task.stage, "cell-stage"), status, textNode("span", localTime(task.created_at), "cell-time"), textNode("span", "›", "cell-arrow"));
+            button.append(stock, textNode("span", stageName(task.stage), "cell-stage"), status, textNode("span", localTime(task.created_at), "cell-time"), textNode("span", "›", "cell-arrow"));
             button.addEventListener("click", () => open(task.id));
             area.append(button);
         }
@@ -905,6 +977,8 @@
             api("/api/tasks/" + id + "/publications"),
             api("/api/tasks/" + id + "/diagnosis"),
         ]);
+        if (selected !== id)
+            return;
         const fragment = $("#detail-template").content.cloneNode(true);
         function d(s) { return query(s, fragment); }
         d(".detail-title").textContent = task.result?.stock_name || task.stock;
@@ -936,6 +1010,9 @@
                 ? "重试会创建一条新任务，原任务保留。重试前请确认没有重复产物。"
                 : "重试会创建一条参数相同的新任务，原任务保留供对照。";
         }
+        progressTask = task;
+        lastProgressSync = Date.now();
+        renderGeneration(fragment, task);
         const script = task.result?.approved_script;
         for (const turn of script?.turns || []) {
             const p = textNode("p", "");
@@ -946,7 +1023,7 @@
             d(".script").textContent = task.status === "running" ? "正在生成脚本与媒体，请稍候…" : "暂无可审阅脚本。";
         const chosen = task.params || {};
         const summary = Object.keys(chosen).length ? Object.entries(chosen).map(([key, value]) => `${paramLabels[key] || key} ${typeof value === "boolean" ? (value ? "开" : "关") : value}`).join(" · ") : "全部使用默认值";
-        for (const [key, value] of [["视频类型", task.type_id], ["对话模型", task.model], ["画幅", task.result?.canvas || "等待生成"], ["本次参数", summary], ["当前阶段", task.stage]])
+        for (const [key, value] of [["视频类型", task.type_id], ["对话模型", task.model], ["画幅", task.result?.canvas || "等待生成"], ["本次参数", summary], ["当前阶段", stageName(task.stage)]])
             d(".metadata").append(textNode("dt", key), textNode("dd", value || ""));
         for (const artifact of task.artifacts) {
             const url = `/api/tasks/${id}/artifacts/${artifact.id}`;
@@ -1004,8 +1081,11 @@
         }
         body.dataset.task = id;
         body.dataset.status = task.status;
+        body.dataset.stage = task.stage;
         body.dataset.publications = JSON.stringify(pubs.publications.map(p => [p.id, p.status]));
         body.replaceChildren(fragment);
+        if (task.status === "succeeded")
+            notice("视频已生成，可以审阅成片、脚本与封面。");
         setPane(currentPane);
         if (!$("#task-dialog").open)
             $("#task-dialog").showModal();
@@ -1083,25 +1163,47 @@
         return open(location.hash.slice(1)); }).catch(e => notice(message(e)));
     window.addEventListener("hashchange", () => { const id = location.hash.slice(1); if (id && id !== selected)
         open(id).catch(e => notice(message(e))); });
+    let polling = false;
     setInterval(async () => {
-        if (document.hidden)
+        if (document.hidden || polling)
             return;
+        polling = true;
         try {
             await list();
             const dialog = $("#task-dialog");
             if (!dialog.open || !selected)
                 return;
-            const t = await api("/api/tasks/" + selected);
-            const pubs = await api("/api/tasks/" + selected + "/publications");
+            const id = selected;
+            const t = await api("/api/tasks/" + id);
+            const pubs = await api("/api/tasks/" + id + "/publications");
+            if (selected !== id || !dialog.open)
+                return;
             const body = $("#task-body");
             const changed = body.dataset.status !== t.status || body.dataset.publications !== JSON.stringify(pubs.publications.map(p => [p.id, p.status]));
             const needsMedia = !body.querySelector("video") && !body.querySelector(".placeholder");
             if (changed || needsMedia)
-                await open(selected);
-            body.dataset.status = t.status;
+                await open(id);
+            else {
+                progressTask = t;
+                lastProgressSync = Date.now();
+                renderGeneration(body, t);
+                if (body.dataset.stage !== t.stage) {
+                    body.dataset.stage = t.stage;
+                    const labels = body.querySelectorAll(".metadata dt");
+                    for (const label of labels)
+                        if (label.textContent === "当前阶段" && label.nextElementSibling)
+                            label.nextElementSibling.textContent = stageName(t.stage);
+                }
+            }
         }
         catch (e) {
-            notice(message(e));
+            if (progressTask && $("#task-dialog").open)
+                renderGeneration($("#task-body"), progressTask, false, message(e));
+            else
+                notice(message(e), "error");
+        }
+        finally {
+            polling = false;
         }
     }, 2500);
 })();

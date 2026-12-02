@@ -43,6 +43,7 @@ class Worker:
                 pipeline = self.pipeline_factory(config)
                 pipeline.progress_callback = lambda stage: self.store.stage(task_id, stage)
                 result = pipeline.run(task["stock"], render=True, publish=False)
+                self.store.stage(task_id, "validate")
                 video = Path(result.get("video_path") or "")
                 if not video.is_file() or video.stat().st_size == 0 or not video.resolve().is_relative_to(staging.resolve()):
                     raise ValueError("missing rendered media")
