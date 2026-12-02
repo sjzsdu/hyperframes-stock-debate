@@ -50,6 +50,8 @@ docker compose exec -T --user 10001:10001 \
 
 登录与发布子进程还会独立建立私有 XDG 配置/缓存目录，避免旧入口或部署环境覆盖导致 crashpad 再次失败；保留已有的可写 HOME 和浏览器二进制缓存位置。二维码准备有独立预算 `publish.login_qrcode_timeout_seconds`（默认 60 秒，须为有限正数），包含 B站工具准备阶段；拿到二维码后的手机确认仍使用 `publish.login_timeout_seconds`（默认 300 秒）的总会话预算。准备失败会显示最后阶段并释放登录锁，取消后可立即重试。视频号二维码提取失败会保留活页面并明确报错，不再等待一张未显示的二维码。
 
+视频号扫码后会从微信 iframe 回传「已扫描／等待手机确认／正在复核」；进入 `/platform` 等主页时，以私有临时 cookie 快照复核，验证通过才保存正式登录态。仅扫码、二维码消失或页面跳转不会直接判成功；仍需账号选择或安全验证时按活页面操作，超时会保留最后阶段。刷新二维码会重置这一轮扫码进度。
+
 可选桌面查看器：`uv pip install --python .venv/bin/python -e '.[desktop]'`，然后 `.venv/bin/tangulunjin-desktop --url http://127.0.0.1:8765`。服务独立运行，关闭窗口不停止任务。首版桌面只查看同一任务、下载成片和读发布报告，生成/预检/发布从 Web 发起。已验证目标为 macOS；Windows/Linux 分发及签名未验证。
 
 SAU 已从主仓移出。按 [外置发布工具说明](third_party/README.md) 导出固定快照、安装锁定依赖、设置同一个绝对 `publish.sau_dir` 与 `sau_executable`。目录缺失时预检显示可操作提示，生成不受影响。下方历史 CLI 指引中的工具根统一指运营者安装的外置目录。真实登录在服务主机操作。

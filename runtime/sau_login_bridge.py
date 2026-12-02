@@ -24,9 +24,11 @@ import re
 import select
 import subprocess
 import sys
+import tempfile
 import threading
 import time
 from typing import Any
+from urllib.parse import urlsplit
 
 # The SAU venv does not install stocktalk. The bridge ships beside the app's
 # source tree, and this shared helper has no third-party imports.
@@ -412,6 +414,67 @@ async def _tencent_observe(page: Any, tencent: Any, account_file: str,
             pass
 
 
+async def _tencent_scan_feedback(tencent: Any, page: Any, context: Any,
+                                 account_file: str, original_completed: Any,
+                                 progress: dict[str, Any]) -> bool:
+    def notify(key: str, detail: str) -> None:
+        if progress.get('state') != key:
+            progress.update(state=key, detail=detail)
+            emit('status', detail=detail)
+
+    scanned, confirmed, needs_action = False, False, False
+    for target in [page, *getattr(page, 'frames', [])]:
+        try:
+            scanned |= await asyncio.wait_for(tencent._is_tencent_qrcode_scanned(target), timeout=2)
+            text = await target.locator('body').inner_text(timeout=700)
+            lines = {line.strip() for line in text.splitlines() if line.strip()}
+            scanned |= bool(lines & {'扫描成功', '扫码成功', '已扫描', '已扫码', '请在手机上确认登录'})
+            confirmed |= bool(lines & {'登录成功', '已确认登录'})
+            needs_action |= any(hint in text for hint in ('选择视频号', '选择账号', '安全验证', '短信验证'))
+        except Exception:
+            continue  # a detached iframe must not abort an otherwise live login
+    scanned = scanned or bool(progress.get('scanned'))
+    confirmed = confirmed or bool(progress.get('confirmed'))
+    progress.update(scanned=scanned, confirmed=confirmed)
+    try:
+        complete = await asyncio.wait_for(original_completed(page), timeout=3)
+    except Exception:
+        complete = False
+    url = urlsplit(str(page.url))
+    platform_page = (url.hostname == 'channels.weixin.qq.com'
+                     and url.path.startswith('/platform') and 'login' not in url.path.lower())
+    if complete or platform_page or confirmed:
+        now = time.monotonic()
+        if now - progress.get('probe_at', float('-inf')) >= 15:
+            progress['probe_at'] = now
+            notify('checking', '检测到登录页面变化，正在复核视频号登录态…')
+            snapshot = None
+            try:
+                # Verify a private snapshot first: redirects/QR disappearance
+                # alone must never replace the operator's existing credentials.
+                with tempfile.NamedTemporaryFile(prefix='.tencent-probe-', suffix='.json',
+                                                  dir=Path(account_file).parent, delete=False) as handle:
+                    snapshot = Path(handle.name)
+                await context.storage_state(path=str(snapshot))
+                if await asyncio.wait_for(tencent.cookie_auth(str(snapshot)), timeout=15):
+                    progress['verified'] = True
+                    return True
+                notify('unverified', '页面已变化，但登录态复核尚未通过；请查看浏览器画面是否还有确认或账号选择。')
+            except Exception as exc:
+                notify('probe_error', f'登录态复核暂未完成（{type(exc).__name__}），正在等待平台响应。')
+            finally:
+                if snapshot is not None:
+                    snapshot.unlink(missing_ok=True)
+        return False
+    if needs_action:
+        notify('action', '视频号页面需要账号选择或安全验证，请按浏览器画面提示操作。')
+    elif scanned:
+        notify('scanned', '已扫描二维码，请在手机微信上确认登录；网页会继续复核。')
+    elif not scanned:
+        notify('waiting', '正在等待微信扫码；扫码后请在手机上确认登录。')
+    return False
+
+
 async def _tencent_login(tencent: Any, account_file: str, headless: bool,
                          timeout_seconds: float, callback: Any) -> dict:
     """Do not enter a scan wait unless a QR image has actually reached the web UI.
@@ -435,19 +498,24 @@ async def _tencent_login(tencent: Any, account_file: str, headless: bool,
         context = None
         stop = asyncio.Event()
         observer = None
+        original_completed = getattr(tencent, '_is_tencent_login_completed', None)
+        progress: dict[str, Any] = {}
+        def feedback_callback(payload: dict) -> Any:
+            progress.clear()  # a refreshed QR starts a new scan/confirmation cycle
+            return callback(payload)
         try:
             context = await browser.new_context()
             page = await context.new_page()
             await page.goto(tencent.TENCENT_LOGIN_URL, wait_until='domcontentloaded', timeout=30000)
             await asyncio.wait_for(_emit_page_view(page, force=True), timeout=5)
-            observer = asyncio.create_task(_tencent_observe(page, tencent, account_file, callback, stop))
+            observer = asyncio.create_task(_tencent_observe(page, tencent, account_file, feedback_callback, stop))
             if not headless and sys.platform == 'darwin' and await tencent._try_tencent_quick_login(page):
                 result = tencent._build_login_result(True, 'success', '视频号快捷登录成功', account_file)
             else:
                 emit('status', detail='视频号登录页已打开，正在提取微信二维码…')
                 try:
                     info = await asyncio.wait_for(tencent._save_tencent_qrcode(
-                        page, account_file, qrcode_callback=callback), timeout=20)
+                        page, account_file, qrcode_callback=feedback_callback), timeout=20)
                     if not info or not (info.get('image_path') or info.get('image_data_url')):
                         raise RuntimeError('平台未返回二维码图片')
                 except Exception as exc:
@@ -455,12 +523,22 @@ async def _tencent_login(tencent: Any, account_file: str, headless: bool,
                         False, 'failed', f'视频号二维码提取失败：{type(exc).__name__}: {exc}；'
                         f'请检查网页中的浏览器画面与服务端网络。最后页面：{page.url}', account_file)
                 remaining = max(1.0, timeout_seconds - (time.monotonic() - started) - 15)
+                if original_completed is not None:
+                    async def completed_with_feedback(current_page: Any) -> bool:
+                        return await _tencent_scan_feedback(
+                            tencent, current_page, context, account_file, original_completed, progress)
+                    tencent._is_tencent_login_completed = completed_with_feedback
                 result = await asyncio.wait_for(tencent._wait_for_tencent_login(
-                    page, account_file, info, qrcode_callback=callback,
+                    page, account_file, info, qrcode_callback=feedback_callback,
                     max_checks=_login_max_checks(remaining)), timeout=remaining)
+                if result.get('status') == 'timeout':
+                    result['message'] = ('视频号扫码等待超时；最后阶段：' +
+                                         progress.get('detail', '尚未检测到可验证的登录态') +
+                                         '；请查看浏览器画面，未把跳转或扫码直接认定为成功。')
             if result.get('success'):
                 await context.storage_state(path=account_file)
-                if not await asyncio.wait_for(tencent.cookie_auth(account_file), timeout=10):
+                if not progress.get('verified') and not await asyncio.wait_for(
+                        tencent.cookie_auth(account_file), timeout=10):
                     return tencent._build_login_result(
                         False, 'cookie_invalid', '视频号扫码完成，但新会话复核未通过', account_file)
             return result
@@ -468,6 +546,8 @@ async def _tencent_login(tencent: Any, account_file: str, headless: bool,
             return tencent._build_login_result(
                 False, 'timeout', '视频号登录阶段超时；请检查浏览器画面和服务端网络后重试', account_file)
         finally:
+            if original_completed is not None:
+                tencent._is_tencent_login_completed = original_completed
             stop.set()
             if observer is not None:
                 observer.cancel()
