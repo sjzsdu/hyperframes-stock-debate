@@ -156,6 +156,15 @@
 <template id="detail-template">
   <div class="detail-hero"><div class="hero-line"><h2 class="detail-title"></h2><span class="badge detail-status"></span></div><p class="detail-id hint"></p><p class="detail-error notice" hidden></p></div>
   <section class="detail-pane" data-pane="overview">
+    <section class="generation-progress" aria-label="视频生成进度" hidden>
+      <div class="generation-heading"><h3 class="generation-title" aria-live="polite"></h3><span class="generation-elapsed"></span></div>
+      <p class="generation-description"></p>
+      <ol class="generation-steps" aria-label="生成步骤"></ol>
+      <p class="generation-estimate"></p>
+      <p class="generation-warning" role="status" hidden></p>
+      <p class="generation-sync"></p>
+      <div class="generation-actions"><button type="button" class="secondary refresh-generation">刷新状态</button><span class="hint">可关闭此窗口，稍后回到任务列表查看结果。</span></div>
+    </section>
     <section class="failure-card" hidden><div class="failure-head"><span class="failure-mark">!</span><div><h3 class="failure-title"></h3><p class="failure-summary"></p></div></div><ol class="failure-actions"></ol><div class="failure-buttons"><button type="button" class="retry-task">重试这条任务</button><button type="button" class="secondary acknowledge-retry" hidden>确认无重复产物后重试</button></div><p class="hint failure-note"></p></section>
     <div class="media-grid"><video controls preload="metadata" hidden></video><img class="cover" alt="视频封面" hidden></div>
     <dl class="metadata"></dl>
