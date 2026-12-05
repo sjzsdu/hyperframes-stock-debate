@@ -186,20 +186,20 @@ tts:
   #             满意的声音，但违反「只依赖 oneapi」硬约束，保留作底座不启用。
   #   bailian-cli / dashscope-ws / auto —— 更旧的回滚底座。
   provider: oneapi
+  # 2026-12-04 切回豆包：中转已开通「语音合成2.0」（后付费，0.0003 元/字，
+  # 首期 20000 字免费），模型名 seed-tts-2.0 会作为 X-Api-Resource-Id 直发
+  # openspeech.bytedance.com，音色用 characters.*.voice_id。
+  # **不要再配 emotion_tags**：豆包的 2.0 不认 [excited]/[serious] 这类文本标签，
+  # 硬塞会被念出来；情感靠语速/音调微调（EMOTION_PROSODY）与 characters.instruction。
   options:
-    voice: longanhuan_v3.1
-    # 网关白名单里唯一的男声 longfei_v3.1（热血磁性男 30-35岁）。
-    # 情感标签按角色注入 text 开头，恢复豆包时代「热情/冷静」的对辩气质。
+    voice: zh_female_shuangkuaisisi_uranus_bigtts
+    # 音色沿用 2026-10-07 的 A/B 结果：多头=爽快思思，空头/独白=解说小明。
     voice_map:
-      bull: longanhuan_v3.1
-      bear: longfei_v3.1
-      narrator: longfei_v3.1
-    emotion_tags:
-      bull: excited      # 热情、兴奋、带冲劲
-      bear: serious      # 冷静、审视、笃定克制
-      narrator: serious
+      bull: zh_female_shuangkuaisisi_uranus_bigtts
+      bear: zh_male_jieshuoxiaoming_uranus_bigtts
+      narrator: zh_male_jieshuoxiaoming_uranus_bigtts
     response_format: wav
-  model: qwen-audio-3.1-tts-flash
+  model: seed-tts-2.0
   output_format: wav
   # 音频会保留约 60ms 尾音，再留 120ms 对话换气，避免机械空档。
   pause_between_segments: 0.12

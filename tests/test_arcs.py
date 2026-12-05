@@ -59,10 +59,11 @@ def test_pruning_drops_the_beats_this_stock_cannot_support() -> None:
     full = prune_beats(ARCS["annual"], FULL)
     thin = prune_beats(ARCS["annual"], THIN)
     # FULL 带资讯：news 拍保留；THIN 没资讯：news 拍被剪（optional，只影响自己）
+    # FULL 带 quote.price：盘面与走势（tape）拍保留（2026-12-05：走势拍加入对辩骨架）
     assert [beat.key for beat in full] == ["revenue", "margin", "cash", "occupied", "shadow",
-                                           "news", "closing"]
-    # 只有行情时，年报逐条只剩那个不依赖数据的隐患节拍（closing 无数据依赖，保留）
-    assert [beat.key for beat in thin] == ["shadow", "closing"]
+                                           "tape", "news", "closing"]
+    # 只有行情时，年报逐条只剩隐患拍（无数据依赖）+ 盘面拍（quote.price 足够撑盘面）+ closing
+    assert [beat.key for beat in thin] == ["shadow", "tape", "closing"]
     assert "f10.主营构成.明细" in missing_needs(ARCS["annual"], THIN)
 
 
@@ -70,9 +71,9 @@ def test_thin_data_falls_back_to_the_mainline() -> None:
     choice = select_arc(THIN, code="000001", day="2026-09-22")
     assert choice.arc is MAINLINE
     assert choice.eligible == ()
-    # THIN 没资讯：回退主线的 news 拍也被剪掉，剩下的就是这串
+    # THIN 没资讯：回退主线的 news 拍也被剪掉；但 quote.price 在，盘面与走势拍保留
     assert [beat.key for beat in choice.beats] == ["business", "industry", "financial",
-                                                   "risk", "valuation", "wrap", "closing"]
+                                                   "risk", "valuation", "tape", "wrap", "closing"]
     # 为什么没用数据驱动骨架，要能事后解释（缺哪份数据）
     assert {arc_id for arc_id, _ in choice.skipped} == {"crack", "customer", "annual", "peers"}
 
@@ -109,8 +110,10 @@ def test_forced_arc_is_honoured_and_still_pruned() -> None:
     # 强制指定但数据不够：照旧按数据剪枝，缺哪拍是可见的（arc.report().pruned）
     forced_thin = select_arc(THIN, configured="crack", code="1")
     assert forced_thin.forced
-    assert [beat.key for beat in forced_thin.beats] == ["challenge", "concede", "fork", "closing"]
+    assert [beat.key for beat in forced_thin.beats] == ["challenge", "concede", "fork", "tape", "closing"]
     assert "odd" in forced_thin.report()["pruned"]
+    # quote.price 在，盘面拍没有被剪
+    assert "tape" not in forced_thin.report()["pruned"]
 
 
 def test_unknown_arc_name_falls_back_instead_of_raising() -> None:
@@ -198,6 +201,34 @@ def test_news_beat_is_present_with_news_and_optional_without() -> None:
     # news 的缺席不会出现在 skipped 解释里（它不是落选原因）
     for _arc_id, missing in choice.skipped:
         assert "news.items" not in missing
+
+
+def test_tape_beat_is_present_optional_and_pruned_without_quote() -> None:
+    """2026-12-05 用户反馈：debate drifting 成「读财报」。每条对辩骨架都必须有一拍
+    正面辩论盘面与走势（含少量技术分析），且这拍是 optional——没有行情数据时只剪这
+    一拍，不连累骨架资格。独白形态的骨架不参与对辩，这里只校验对辩注册表 ARCS。"""
+    from stocktalk.modules.arcs import ARCS, TAPE_BEAT
+
+    assert TAPE_BEAT.key == "tape"
+    assert TAPE_BEAT.optional
+
+    for arc in ARCS.values():
+        keys = [beat.key for beat in arc.beats]
+        assert "tape" in keys, f"{arc.id} 缺盘面与走势拍"
+        tape_beats = [beat for beat in arc.beats if beat.key == "tape"]
+        assert len(tape_beats) == 1, f"{arc.id} 有多个盘面拍"
+        assert tape_beats[0].optional, f"{arc.id} 的盘面拍必须是 optional"
+
+    # 有 quote / stockinfo：盘面拍在，且依赖全中
+    with_quote = select_arc(FULL, code="001216", day="2026-12-05")
+    assert "tape" in [beat.key for beat in with_quote.beats]
+
+    # 没行情数据（quote/technical/stockinfo 全缺）：盘面拍被剪，但骨架不回退、不硬凑
+    no_tape_data = {k: v for k, v in FULL.items() if k not in ("quote", "technical", "stockinfo")}
+    choice = select_arc(no_tape_data, code="001216", day="2026-12-05")
+    assert choice.arc.id in {"crack", "customer", "annual", "peers"}
+    assert "tape" not in [beat.key for beat in choice.beats]
+    assert "tape" in choice.report()["pruned"]
 
 
 if __name__ == "__main__":

@@ -1,0 +1,17 @@
+# 本机运营配置（Linux / sjzsdu）——由安装过程生成，只写绝对路径，不含任何密钥。
+# 启动时叠加在内置 default.yaml 之上（深度合并）：
+#   ONEAPI_API_KEY=sk-... .venv/bin/tangulunjin-web --config config.local.yaml --data-dir .platform/live
+#   ONEAPI_API_KEY=sk-... .venv/bin/tangulunjin 600519 --config config.local.yaml
+
+publish:
+  account: default
+  # 只发这四个平台（默认五平台里的百家号不发，要发时加 --platforms 或改回这行）
+  platforms: [douyin, bilibili, kuaishou, tencent]
+  # 外置 SAU 发布运行时（scripts/export_sau_runtime.py 导出 + uv sync 安装）
+  sau_dir: /home/sjz/.local/share/stocktalk/sau
+  sau_executable: /home/sjz/.local/share/stocktalk/sau/.venv/bin/sau
+
+cover:
+  # Playwright/Patchright 自带的 Chromium；留空也会从 PATH 探测到同名软链
+  # ~/.local/bin/chromium -> 这个二进制。写死绝对路径，避免哪天缓存目录被清后静默降级成无封面发布。
+  chrome_path: /home/sjz/.cache/ms-playwright/chromium-1255/chrome-linux64/chrome

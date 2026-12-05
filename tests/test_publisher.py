@@ -326,6 +326,24 @@ def test_publish_requires_video_file(tmp_path: Path) -> None:
         publisher.publish(tmp_path / "missing.mp4", SCRIPT, "贵州茅台", "600519")
 
 
+def test_publish_refuses_while_same_video_is_already_publishing(
+        tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    from stocktalk.modules.runtime_lock import account_lock
+
+    monkeypatch.setenv("STOCKTALK_STATE_DIR", str(tmp_path / "state"))
+    video = tmp_path / "video.mp4"
+    video.write_bytes(b"\x00\x00\x00\x18ftypmp42")
+    commands: list[list[str]] = []
+    publisher = SauPublisher({"publish": {"platforms": ["douyin"], "preflight": False}},
+                             runner=fake_runner_factory(commands), sau_bin="sau")
+    with account_lock("publish", video.stem):
+        with pytest.raises(PublishError, match="已有发布进程"):
+            publisher.publish(video, SCRIPT, "贵州茅台", "600519")
+    assert commands == []
+    publisher.publish(video, SCRIPT, "贵州茅台", "600519")
+    assert commands
+
+
 def test_publish_requires_configured_platforms(tmp_path: Path) -> None:
     video = tmp_path / "video.mp4"
     video.write_bytes(b"\x00\x00\x00\x18ftypmp42")

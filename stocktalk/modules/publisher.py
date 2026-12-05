@@ -840,6 +840,29 @@ class SauPublisher:
                 platform_videos: Mapping[str, str | Path] | None = None,
                 covers: Mapping[str, str | Path] | None = None,
                 on_event: Callable[[str, str, str], None] | None = None) -> dict[str, Any]:
+        """Refuse a second concurrent publish of the same video, then upload it.
+
+        平台级账号锁在单次上传结束时就释放，挡不住「两个进程先后各发一轮」——
+        2026-12-04 两条 ``--republish`` 同时补发，抖音和B站因此各多了一条重复
+        稿件。整轮锁按成片文件名加，拿到它之前不启动任何浏览器。
+        """
+        from stocktalk.modules.runtime_lock import AccountBusy, account_lock
+        try:
+            with account_lock("publish", Path(video_path).stem):
+                return self._publish_locked(
+                    video_path, script, stock_name, stock_code, platforms=platforms,
+                    schedule=schedule, platform_videos=platform_videos,
+                    covers=covers, on_event=on_event)
+        except AccountBusy:
+            raise PublishError(
+                f"已有发布进程在处理 {Path(video_path).name}，请等它结束再补发") from None
+
+    def _publish_locked(self, video_path: str | Path, script: Mapping[str, Any], stock_name: str,
+                        stock_code: str, platforms: Sequence[str] | None = None,
+                        schedule: str | None = None,
+                        platform_videos: Mapping[str, str | Path] | None = None,
+                        covers: Mapping[str, str | Path] | None = None,
+                        on_event: Callable[[str, str, str], None] | None = None) -> dict[str, Any]:
         """Upload one MP4 to each configured platform; returns a per-platform report.
 
         ``platform_videos`` lets a platform receive its own cut (e.g. a

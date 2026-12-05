@@ -3,7 +3,7 @@ import unittest
 from unittest.mock import patch
 
 from stocktalk.modules.dialogue_generator import (SPOTLIGHT_VALUE_LIMIT, DialogueGenerationError,
-                                                 DialogueGenerator, clip_spotlight_value)
+                                                 DialogueGenerator, MonologueGenerator, clip_spotlight_value)
 
 
 class DialogueGeneratorTests(unittest.TestCase):
@@ -34,10 +34,14 @@ class DialogueGeneratorTests(unittest.TestCase):
         self.assertIn("不要编号、不要 Round", calls[0][0][calls[0][0].index("--message") + 1])
         self.assertIn("行业", calls[0][0][calls[0][0].index("--system") + 1])
 
-    def test_prompt_focuses_on_business_not_technicals(self):
+    def test_debate_prompt_frames_trend_debate_covering_business_and_tape(self):
+        """2026-12-05 用户反馈：debate drifting 成「读财报」。对辩形态的主轴必须是
+        多空辩论这只股票的走势，证据铺满主营/财务/产业/盘面（含少量技术分析）四块；
+        旧的「技术信号最多一句带过」偏向只保留在独白形态，不能再压在对辩上。"""
         generator = DialogueGenerator(runner=lambda argv, timeout: self._response())
         system = generator._system_prompt()
         message = generator._user_prompt({"code": "1"})
+        # 生意主体不变：主营/行业/公司档案仍是讲生意的第一手依据
         self.assertIn("靠什么赚钱", system)
         self.assertIn("行业", system)
         self.assertIn("生意", system)
@@ -49,7 +53,17 @@ class DialogueGeneratorTests(unittest.TestCase):
         # 数据里没有的产品/客户/管理层一律不得脑补
         self.assertIn("不得编造", system)
         self.assertIn("至少一半的篇幅围绕公司业务和行业本身", message)
-        self.assertIn("技术信号最多作为一句带过的佐证", message)
+        # 对辩主轴：辩论走势，盘面与技术面要正面交锋，不再是「最多一句带过」
+        self.assertIn("辩论这只股票的走势", system)
+        self.assertIn("盘面与走势", system)
+        self.assertIn("盘面与走势（含少量技术分析）", message)
+        self.assertNotIn("技术信号最多作为一句带过的佐证", message)
+        # 独白形态保持原行为：技术信号仍最多一句带过（默认值分叉，不能误伤独白）
+        mono = MonologueGenerator(runner=lambda argv, timeout: self._response())
+        mono_system = mono._system_prompt()
+        mono_message = mono._user_prompt({"code": "1"})
+        self.assertIn("技术信号最多作为一句带过的佐证", mono_message)
+        self.assertNotIn("辩论这只股票的走势", mono_system)
 
     def test_prompt_budgets_characters_from_the_duration_target(self):
         """A 110s target must become a hard character budget, not 'about 2 minutes'."""
