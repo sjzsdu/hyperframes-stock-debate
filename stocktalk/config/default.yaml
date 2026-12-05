@@ -11,8 +11,14 @@ dialogue:
     api_key_env: ONEAPI_API_KEY
   # 必须与网关 GET /v1/models 返回的 id 完全一致：providers/oneapi.py 的工厂固定
   # validate_model=True，chat() 每次先拉清单，model 不在里面直接抛 MODEL_UNAVAILABLE。
-  # 2026-11-23 实测该网关清单（11 项）中可用于对话的 id：
-  #   qwen-plus（推荐，中文长剧本 + 稳定 JSON 输出）、deepseek-v4-flash、deepseek-v4-pro
+  # 2026-12-05 实测（真剧本 ~18k 字符输入，非流式）：
+  #   qwen 系（qwen-plus/qwen3.7-plus）走中转商阿里百炼上游，该上游欠费 overdue-payment；
+  #   deepseek-v4-flash / v4.1-flash / kimi-k3.1-pro 是重推理模型：先思考 200-375 秒才出正文，
+  #     非流式下必然撞 socket 超时，不可用；glm-5.3/flash 同样 reasoning 占满、正文为空。
+  #   doubao-seed-2.0-mini：能出片但模型太弱、立场时对时错，仅作 qwen 修好前的临时备选。
+  # 2026-12-05 用户决策：等中转商修好阿里百炼渠道后回到 qwen-plus（76s、稳定、听话）。修好前
+  #   若要临时出片，把 model 改成 doubao-seed-2.0-mini 即可（max_tokens=20000 已就绪）。
+  # 推理模型 content 只装正文、reasoning_content 装思考：body 要取 content，别取 reasoning。
   # 不要用 text-embedding-v3 / qwen3-vl-embedding / chat（content 为空，只有 reasoning_content）。
   model: qwen-plus
   # 供应商专属参数（openai-compatible 才需要）：
@@ -42,8 +48,10 @@ dialogue:
   # ——短交锋节奏更像辩论，一人一口气讲 27 秒太闷。轮数按典型单轮 60 字估：
   # 576-1440 字 → 9-24 轮。130 字旧值曾被嫌"一口气太长"。
   max_line_chars: 80
-  # 1440 字正文 + 每轮 JSON 结构（speaker/beat/visual）约 3000 token，留一倍余量。
-  max_tokens: 8000
+  # 1440 字正文 + 每轮 JSON 结构（speaker/beat/visual）约 3000 token。
+  # 2026-12-05：推理模型（doubao-seed-2.0-mini 等）会先花数千 token 思考再写正文，
+  #   max_tokens=8000 会被截断成非法 JSON（实测 1342 字截断），提到 20000 才够。
+  max_tokens: 20000
   temperature: 0.8
   # 剧本骨架（2026-09-22）。此前"怎么讲"写死在 prompt 字符串里，导致每一期的
   # 节拍序列、开场句式、收尾方式完全一样，看三期就疲（用户反馈）。
