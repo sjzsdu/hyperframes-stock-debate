@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import importlib.util
 import io
 import json
@@ -149,6 +150,224 @@ def test_bilibili_login_failure_reports_actionable_detail(tmp_path):
     assert code == 1 and rows[-1]['event'] == 'failed'
     assert '网页暂不支持' not in rows[-1]['detail']
     assert 'biliup code=1' in rows[-1]['detail']
+
+
+def test_bilibili_handles_cursor_query_and_reduced_menu(tmp_path):
+    module = load_bridge()
+    module.EVENT_STREAM = io.StringIO()
+    module._QR_PATHS.clear()
+    module.BILIBILI_MENU_TIMEOUT = 2.0
+    module._biliup_binary = lambda: _fake_biliup(tmp_path, f'''
+        import os, pathlib, select, sys, termios, tty, time
+        tty.setraw(0)
+        os.write(1, b"\\x1b[6n")
+        if not select.select([0], [], [], 1)[0]: sys.exit(2)
+        if b"R" not in os.read(0, 64): sys.exit(3)
+        print("? 选择一种登录方式 ›\\n❯ 短信登录\\n  扫码登录", flush=True)
+        if not select.select([0], [], [], 1)[0]: sys.exit(4)
+        os.read(0, 64)
+        print("✔ 选择一种登录方式 · 扫码登录", flush=True)
+        pathlib.Path("qrcode.png").write_bytes({PNG!r})
+        pathlib.Path(sys.argv[2]).write_text("{{}}")
+        time.sleep(0.8)
+    ''')
+    result = module._bilibili_login(tmp_path / 'bilibili_fixture.json', tmp_path)
+    assert result['success'] is True
+    assert any(r['event'] == 'qrcode' for r in _events(module.EVENT_STREAM))
+
+
+def _tencent_fixture(module, tmp_path, *, missing_qr=False):
+    calls = []
+
+    class Page:
+        url = 'https://channels.weixin.qq.com/'
+        async def goto(self, url, **kwargs):
+            calls.append(('goto', kwargs))
+        async def screenshot(self, **kwargs):
+            return b'fixture-jpeg'
+
+    page = Page()
+    class Context:
+        async def new_page(self): return page
+        async def storage_state(self, path):
+            Path(path).write_text('{}')
+        async def close(self): calls.append(('context_closed', True))
+    class Browser:
+        async def new_context(self): return Context()
+        async def close(self): calls.append(('browser_closed', True))
+    async def launch(**kwargs): return Browser()
+    @contextlib.asynccontextmanager
+    async def factory():
+        yield types.SimpleNamespace(chromium=types.SimpleNamespace(launch=launch))
+    async def save(page, account_file, **kwargs):
+        if missing_qr:
+            raise RuntimeError('iframe QR image missing')
+        kwargs['qrcode_callback']({'image_data_url': 'data:image/png;base64,AAAA'})
+        return {'image_path': '', 'image_data_url': 'data:image/png;base64,AAAA'}
+    async def wait(page, account_file, info, **kwargs):
+        calls.append(('wait', kwargs))
+        return {'success': True, 'status': 'success', 'message': '扫码成功'}
+    async def auth(path): return True
+    tencent = types.SimpleNamespace(
+        async_playwright=factory, _build_launch_kwargs=lambda **kw: kw,
+        TENCENT_LOGIN_URL=page.url, _save_tencent_qrcode=save,
+        _wait_for_tencent_login=wait, cookie_auth=auth,
+        _build_login_result=lambda ok, status, message, *a: {
+            'success': ok, 'status': status, 'message': message})
+    return tencent, calls
+
+
+def test_tencent_emits_qr_and_live_view_before_waiting(tmp_path):
+    module = load_bridge()
+    module.EVENT_STREAM = io.StringIO()
+    tencent, calls = _tencent_fixture(module, tmp_path)
+    result = asyncio.run(module._tencent_login(tencent, str(tmp_path / 'account.json'),
+                                              True, 300, module.qrcode_callback))
+    assert result['success']
+    assert {'qrcode', 'page_view'} <= {r['event'] for r in _events(module.EVENT_STREAM)}
+    assert dict(calls)['goto']['wait_until'] == 'domcontentloaded'
+    assert dict(calls)['wait']['max_checks'] * 3 < 300
+    assert dict(calls)['browser_closed']
+
+
+def test_tencent_missing_qr_fails_instead_of_waiting_for_invisible_scan(tmp_path):
+    module = load_bridge()
+    module.EVENT_STREAM = io.StringIO()
+    tencent, calls = _tencent_fixture(module, tmp_path, missing_qr=True)
+    result = asyncio.run(module._tencent_login(tencent, str(tmp_path / 'account.json'),
+                                              True, 300, module.qrcode_callback))
+    assert not result['success']
+    assert '二维码' in result['message'] and 'iframe QR image missing' in result['message']
+    assert 'wait' not in dict(calls)
+    assert dict(calls)['browser_closed']
+
+
+def test_tencent_scan_in_wechat_iframe_reaches_web_status(tmp_path):
+    module = load_bridge()
+    module.EVENT_STREAM = io.StringIO()
+    iframe = object()
+    page = types.SimpleNamespace(url='https://channels.weixin.qq.com/login.html', frames=[iframe])
+    async def scanned(target): return target is iframe
+    async def completed(target): return False
+    tencent = types.SimpleNamespace(_is_tencent_qrcode_scanned=scanned)
+    progress = {}
+    assert not asyncio.run(module._tencent_scan_feedback(
+        tencent, page, None, str(tmp_path / 'account.json'), completed, progress))
+    assert any('手机微信上确认' in r.get('detail', '') for r in _events(module.EVENT_STREAM))
+    page.frames = []  # iframe disappears while the parent waits for its callback
+    assert not asyncio.run(module._tencent_scan_feedback(
+        tencent, page, None, str(tmp_path / 'account.json'), completed, progress))
+    assert progress['state'] == 'scanned'
+
+
+def test_tencent_detects_wechat_scan_text_with_different_markup(tmp_path):
+    module = load_bridge()
+    module.EVENT_STREAM = io.StringIO()
+    class Frame:
+        def locator(self, selector): return self
+        async def inner_text(self, **kwargs): return '扫描成功\n请在手机上确认登录'
+    page = types.SimpleNamespace(url='https://channels.weixin.qq.com/login.html', frames=[Frame()])
+    async def scanned(target): return False  # vendor selectors no longer match
+    async def completed(target): return False
+    assert not asyncio.run(module._tencent_scan_feedback(
+        types.SimpleNamespace(_is_tencent_qrcode_scanned=scanned), page, None,
+        str(tmp_path / 'account.json'), completed, {}))
+    assert any('已扫描二维码' in r.get('detail', '') for r in _events(module.EVENT_STREAM))
+
+
+def test_tencent_home_redirect_requires_fresh_cookie_verification(tmp_path):
+    module = load_bridge()
+    module.EVENT_STREAM = io.StringIO()
+    account = tmp_path / 'tencent_main.json'
+    account.write_text('original-cookie-fixture')
+    checked = []
+    page = types.SimpleNamespace(url='https://channels.weixin.qq.com/platform', frames=[])
+    async def scanned(target): return False
+    async def completed(target): return False  # old checker misses this route
+    class Context:
+        async def storage_state(self, path): Path(path).write_text('new-cookie-fixture')
+    async def auth(path):
+        checked.append(Path(path))
+        assert Path(path).read_text() == 'new-cookie-fixture'
+        return True
+    progress = {}
+    result = asyncio.run(module._tencent_scan_feedback(
+        types.SimpleNamespace(_is_tencent_qrcode_scanned=scanned, cookie_auth=auth),
+        page, Context(), str(account), completed, progress))
+    assert result is True and progress['verified'] is True
+    assert account.read_text() == 'original-cookie-fixture'
+    assert checked and all(not path.exists() for path in checked)
+
+
+def test_tencent_redirect_alone_is_not_success(tmp_path):
+    module = load_bridge()
+    module.EVENT_STREAM = io.StringIO()
+    page = types.SimpleNamespace(url='https://channels.weixin.qq.com/platform', frames=[])
+    async def scanned(target): return False
+    async def completed(target): return False
+    class Context:
+        async def storage_state(self, path): Path(path).write_text('unverified-cookie')
+    async def auth(path): return False
+    progress = {}
+    assert not asyncio.run(module._tencent_scan_feedback(
+        types.SimpleNamespace(_is_tencent_qrcode_scanned=scanned, cookie_auth=auth),
+        page, Context(), str(tmp_path / 'account.json'), completed, progress))
+    assert not progress.get('verified')
+    assert not list(tmp_path.glob('*.json'))
+    assert any('尚未通过' in r.get('detail', '') for r in _events(module.EVENT_STREAM))
+
+
+def test_tencent_post_scan_hook_verifies_once_and_restores_vendor_predicate(tmp_path):
+    module = load_bridge()
+    module.EVENT_STREAM = io.StringIO()
+    tencent, calls = _tencent_fixture(module, tmp_path)
+    verified_paths = []
+    async def completed(page): return False
+    async def scanned(page): return False
+    async def auth(path):
+        verified_paths.append(Path(path))
+        return True
+    async def wait(page, account_file, info, **kwargs):
+        page.url = 'https://channels.weixin.qq.com/platform'
+        assert await tencent._is_tencent_login_completed(page)
+        return {'success': True, 'status': 'success', 'message': '扫码成功'}
+    tencent._is_tencent_login_completed = completed
+    tencent._is_tencent_qrcode_scanned = scanned
+    tencent.cookie_auth = auth
+    tencent._wait_for_tencent_login = wait
+    account = tmp_path / 'account.json'
+    result = asyncio.run(module._tencent_login(tencent, str(account), True, 300, module.qrcode_callback))
+    assert result['success'] and account.read_text() == '{}'
+    assert len(verified_paths) == 1 and not verified_paths[0].exists()
+    assert tencent._is_tencent_login_completed is completed
+
+
+def test_tencent_scan_timeout_reports_mobile_confirmation_stage(tmp_path):
+    module = load_bridge()
+    module.EVENT_STREAM = io.StringIO()
+    tencent, calls = _tencent_fixture(module, tmp_path)
+    async def completed(page): return False
+    scanned_now = [True]
+    async def scanned(page): return scanned_now[0]
+    async def wait(page, account_file, info, **kwargs):
+        assert not await tencent._is_tencent_login_completed(page)
+        # Refresh invalidates the old confirmation phase rather than telling
+        # the operator to confirm a QR that has already been replaced.
+        scanned_now[0] = False
+        kwargs['qrcode_callback']({'image_data_url': 'data:image/png;base64,AAAA'})
+        assert not await tencent._is_tencent_login_completed(page)
+        assert '正在等待微信扫码' in _events(module.EVENT_STREAM)[-1]['detail']
+        scanned_now[0] = True
+        assert not await tencent._is_tencent_login_completed(page)
+        return {'success': False, 'status': 'timeout', 'message': 'generic timeout'}
+    tencent._is_tencent_login_completed = completed
+    tencent._is_tencent_qrcode_scanned = scanned
+    tencent._wait_for_tencent_login = wait
+    account = tmp_path / 'account.json'
+    result = asyncio.run(module._tencent_login(tencent, str(account), True, 300, module.qrcode_callback))
+    assert not result['success'] and '最后阶段' in result['message']
+    assert '手机微信上确认' in result['message']
+    assert not account.exists()
 
 
 def test_login_budget_finishes_before_the_watchdog():

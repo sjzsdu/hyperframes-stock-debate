@@ -206,6 +206,15 @@ volumes:
   主镜像还会固定应用 HOME/XDG 配置/缓存目录并修复 Chromium 专用子目录属主。
   这用于防止 root 调试留下不可写目录；并不代表所有 SIGTRAP 都由权限引起。
   浏览器启动失败现在会保留关键 stderr/退出信号；按第四步检查取得生产日志后才能确定具体原因。
+- **浏览器冒烟通过但网页仍报 crashpad**：不要仅检查容器配置。新版在登录桥与发布子进程的创建边界再次隔离 XDG 配置/缓存目录，保留显式 `PLAYWRIGHT_BROWSERS_PATH` 与原有浏览器下载缓存，HOME 只有不可写时才改用应用私有目录。网页登录使用任务数据根下的 `browser-runtime/`；CLI 使用 `STOCKTALK_STATE_DIR/browser-runtime/`（未设置时为用户私有临时目录）。需要更新主应用代码，不能只重新导出 SAU。
+- **视频号/B站一直准备二维码**：新版默认最多准备 60 秒（`publish.login_qrcode_timeout_seconds`），会返回最后阶段；二维码发出后才进入扫码等待。视频号使用 `domcontentloaded` 加载、跳过无头服务器的桌面微信快捷登录，并把二维码提取失败直接交给网页及活页面截图。B站的 PTY 会响应终端光标查询，菜单不再依赖「账号密码/浏览器登录」等全部选项都存在。
+  B站首次可能需要从 GitHub 下载 biliup；部署时建议以应用身份预热，避免让首次扫码承担下载：
+  ```bash
+  docker compose exec -T --user 10001:10001 -e HOME=/data -e PYTHONPATH=/opt/sau \
+    stock-video /opt/sau/.venv/bin/python -c \
+    'from uploader.bilibili_uploader.runtime import ensure_biliup_binary; print(ensure_biliup_binary(force_check=False))'
+  ```
+  若预热请求失败，需要恢复部署机到 GitHub 的网络；延长二维码等待不能修复网络不通。
 - **快手：二维码出来了，扫码后却「没啥用」（2026-12-01 实测）**：网页只显示一张静态二维码，
   扫码后的页面状态（「已扫描，请在手机上确认」/ 风控滑块 / 短信验证）宿主完全看不到；而且
   `ks_setup` 内部调 `get_ks_cookie` 时不传 `max_checks`，默认 `100×3s=300s`，正好等于

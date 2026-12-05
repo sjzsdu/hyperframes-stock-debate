@@ -11,16 +11,21 @@ from __future__ import annotations
 
 from dataclasses import dataclass, field
 import base64
+import codecs
 import json
 import os
 from pathlib import Path
 import re
 import secrets
+import selectors
 import signal
 import subprocess
 import threading
 import time
+import math
 from typing import Any, Callable
+
+from stocktalk.modules.browser_runtime import browser_process_env
 
 TERMINAL_STATES = frozenset({"success", "failed", "timeout", "cancelled"})
 ACTIVE_STATES = frozenset({"pending", "qrcode", "awaiting_code"})
@@ -47,6 +52,7 @@ class LoginSession:
     # 活页面画面走独立图片接口，不塞进轮询 JSON；版本号变化才让前端换 src。
     page_view: str = ""
     view_version: int = 0
+    released: threading.Event = field(default_factory=threading.Event, repr=False)
 
     def public(self) -> dict[str, Any]:
         return {
@@ -61,10 +67,15 @@ class LoginSession:
 
 class LoginFlow:
     def __init__(self, *, timeout: float = DEFAULT_TIMEOUT,
+                 qrcode_timeout: float = 60.0, browser_dir: Path | None = None,
                  on_success: Callable[[str, str], None] | None = None,
                  max_sessions: int = 48,
                  popen: Callable[..., subprocess.Popen] = subprocess.Popen):
         self.timeout = float(timeout)
+        self.qrcode_timeout = float(qrcode_timeout)
+        if not math.isfinite(self.qrcode_timeout) or self.qrcode_timeout <= 0:
+            raise ValueError('login_qrcode_timeout_seconds must be finite and positive')
+        self.browser_dir = browser_dir
         self.on_success = on_success
         self.max_sessions = max(4, int(max_sessions))
         self._popen = popen
@@ -82,9 +93,9 @@ class LoginFlow:
         with self._lock:
             self._sessions[session.session_id] = session
             self._prune()
-        env = dict(os.environ)
-        env["PYTHONPATH"] = str(cwd)
         try:
+            env = browser_process_env(self.browser_dir)
+            env["PYTHONPATH"] = str(cwd)
             session.process = self._popen(
                 command, cwd=str(cwd), env=env,
                 stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
@@ -158,10 +169,12 @@ class LoginFlow:
         """用户关掉登录弹窗就立刻收工，别让互斥锁和浏览器再空转 5 分钟。"""
         session = self._find(session_id, owner)
         if session.state in TERMINAL_STATES:
+            session.released.wait(timeout=1)
             return {"ok": True, "state": session.state}
         if session.process is not None and session.process.poll() is None:
             self._kill(session.process)
         self._finish(session, "cancelled", "已取消登录，可以立即重新发起")
+        session.released.wait(timeout=1)
         return {"ok": True, "state": "cancelled"}
 
     def view(self, session_id: str, owner: str) -> tuple[bytes, str] | None:
@@ -253,47 +266,83 @@ class LoginFlow:
         process = session.process
         assert process is not None and process.stdout is not None
         deadline = time.monotonic() + self.timeout
-        finished = threading.Event()
+        selector = selectors.DefaultSelector()
+        decoder = codecs.getincrementaldecoder("utf-8")(errors="replace")
+        pending = ""
 
-        def watchdog() -> None:
-            while not finished.wait(0.25):
-                if time.monotonic() < deadline:
-                    continue
-                self._kill(process)
-                tail = f"；服务端日志：{session.log_tail}" if session.log_tail else ""
-                self._finish(session, "timeout",
-                             f"登录超时（{self.timeout:g}s 未完成）——二维码可能已失效，请重试" + tail)
+        def consume(raw: str) -> None:
+            line = raw.strip()
+            if not line:
                 return
-
-        watcher = threading.Thread(target=watchdog, name="sau-login-timeout", daemon=True)
-        watcher.start()
-        try:
-            for raw in process.stdout:
-                line = raw.strip()
-                if not line:
-                    continue
-                if line.startswith("{"):
-                    try:
-                        event = json.loads(line)
-                    except (ValueError, TypeError):
-                        continue
-                    if isinstance(event, dict):
-                        self._apply(session, event)
-                    continue
-                # SAU 的终端二维码/日志走 stderr，合并进管道后只留尾部做诊断。
+            if line.startswith("{"):
+                try:
+                    event = json.loads(line)
+                except (ValueError, TypeError):
+                    return
+                if isinstance(event, dict):
+                    self._apply(session, event)
+            else:
                 session.log_tail = (session.log_tail + line)[-300:]
+
+        try:
+            # A descendant may keep the pipe open after its parent was killed.
+            # Never let a blocking readline hold the global login gate forever.
+            fd = process.stdout.fileno()
+            os.set_blocking(fd, False)
+            selector.register(fd, selectors.EVENT_READ)
+            while True:
+                if session.state in TERMINAL_STATES:
+                    try:
+                        process.wait(timeout=1)
+                    except subprocess.TimeoutExpired:
+                        self._kill(process)
+                    break
+                now = time.monotonic()
+                preparing_expired = (session.state == "pending" and not session.qrcode
+                                     and now - session.started >= self.qrcode_timeout)
+                if now >= deadline or preparing_expired:
+                    self._kill(process)
+                    if preparing_expired:
+                        detail = (f"二维码准备超时（{self.qrcode_timeout:g}s，尚未获取二维码）；"
+                                  f"最后阶段：{session.detail}。请检查平台页面与服务端网络。")
+                    else:
+                        tail = f"；服务端日志：{session.log_tail}" if session.log_tail else ""
+                        detail = f"登录超时（{self.timeout:g}s 未完成），请复核平台页面后重试" + tail
+                    self._finish(session, "timeout", detail)
+                    break
+                ready = selector.select(timeout=0.1)
+                if not ready:
+                    if process.poll() is not None:
+                        break
+                    continue
+                chunk = os.read(fd, 65536)
+                if not chunk:
+                    consume(pending + decoder.decode(b"", final=True))
+                    break
+                pending += decoder.decode(chunk)
+                lines = pending.split("\n")
+                pending = lines.pop()
+                for line in lines:
+                    consume(line)
         except (OSError, ValueError):
             pass
         finally:
-            finished.set()
-            watcher.join(timeout=1)
+            selector.close()
+            process.stdout.close()
             if process.poll() is None:
+                self._kill(process)
+            try:
+                process.wait(timeout=1)
+            except subprocess.TimeoutExpired:
                 self._kill(process)
             code = process.poll()
             if session.state in ACTIVE_STATES:
                 detail = session.log_tail or (f"登录进程退出（code={code}）" if code else "")
                 self._finish(session, "failed", detail or "登录未成功，请重试")
-            release()
+            try:
+                release()
+            finally:
+                session.released.set()
 
     @staticmethod
     def _kill(process: subprocess.Popen) -> None:

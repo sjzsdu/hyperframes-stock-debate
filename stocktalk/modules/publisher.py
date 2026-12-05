@@ -41,6 +41,7 @@ from pathlib import Path
 from typing import Any
 
 from stocktalk.modules.numbers import has_digit, to_display
+from stocktalk.modules.browser_runtime import browser_process_env
 from stocktalk.modules.publish_diagnostics import browser_runtime_failed, diagnostic_summary
 
 
@@ -1525,6 +1526,7 @@ class SauPublisher:
         guard = self._make_guard(command)
         process = subprocess.Popen(
             list(command), cwd=cwd, text=True, encoding="utf-8", errors="replace",
+            env=browser_process_env(),
             # A null stdin keeps sau from calling its own `input()` for the 抖音
             # SMS code: that prompt lands on the captured stream, where nobody
             # sees it, and the child blocks forever waiting for a reply.  With

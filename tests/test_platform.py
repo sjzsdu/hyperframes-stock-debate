@@ -616,6 +616,18 @@ def test_web_login_uses_installed_app_bridge(tmp_path, monkeypatch):
     assert wait_state(client, session_id, "success")["detail"] == "登录成功，正在复核状态…"
 
 
+def test_login_without_qrcode_has_separate_preparation_deadline(tmp_path):
+    local, _, _ = login_app(tmp_path, 'echo \'{"event":"status","detail":"正在准备B站工具"}\'\nsleep 10\n',
+                            publish_options={'login_qrcode_timeout_seconds': 0.15})
+    client, headers = browser(local)
+    started = client.post('/api/publish/login', base_url=ORIGIN, headers=headers,
+                          json={'platform': 'bilibili'}).json
+    result = wait_state(client, started['session_id'], 'timeout', attempts=40)
+    assert '二维码准备超时' in result['detail']
+    assert '正在准备B站工具' in result['detail']
+    assert '二维码可能已失效' not in result['detail']
+
+
 def test_web_login_missing_bridge_detail_lists_candidates(tmp_path, monkeypatch):
     local, _, _ = login_app(tmp_path, 'echo \'{"event":"success"}\'\n')
     client, headers = browser(local)
@@ -765,12 +777,8 @@ def test_web_login_actions_and_cancel_release_the_gate(tmp_path):
                             json={"session": session_id})
     assert cancelled.status_code == 200 and cancelled.json["state"] == "cancelled"
     wait_state(client, session_id, "cancelled")
-    for _ in range(40):
-        again = client.post("/api/publish/login", base_url=ORIGIN, headers=headers,
-                            json={"platform": "douyin"})
-        if again.status_code == 202:
-            break
-        time.sleep(0.05)
+    again = client.post("/api/publish/login", base_url=ORIGIN, headers=headers,
+                        json={"platform": "douyin"})
     assert again.status_code == 202
 
 
